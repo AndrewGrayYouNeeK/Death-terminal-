@@ -58,6 +58,13 @@ They apply live on reload.
 Set `DT_PERF_STATS=1` to print frames presented, unchanged frames skipped,
 loop wakeups and PTY bytes/batches when the GUI exits.
 
+Plugin timers (the bundled status-bar clock uses one) wake the loop only when
+they are due. Until this was fixed, the time until the next timer was treated
+as a timestamp, which gave poll() a 0 ms timeout. That made an idle window
+spin at hundreds of thousands of loop wakeups per second (about 450 k/s on the
+test VM). Now a 10 s idle measurement (strace -c) shows
+10 `poll` calls, down from 152 594.
+
 ## Measurements
 
 The machine is a cloud VM with Xvfb-style X11 (`DISPLAY=:2`) and **llvmpipe**
