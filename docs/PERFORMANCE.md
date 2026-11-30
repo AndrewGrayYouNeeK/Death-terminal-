@@ -112,16 +112,57 @@ coloured text):
 | Software raster, 1 dirty row (incl. build) | 1.64 ms + build | **0.12 ms** |
 | Streaming: parse 1 MiB of `yes` + damage frame | — | 117 ms (8.5 MiB/s) |
 
-Reflow on resize with 10 k lines of history: 120→80 columns 130–150 ms,
-80→120 columns 65–75 ms.
+### Resize and reflow
+
+Resizing re-wraps soft-wrapped lines (screen and scrollback) at the new width.
+It runs in two stages:
+
+1. **During a window drag** each resize event re-wraps only the screen and
+   the newest ~200 lines of history (`Terminal.resizeLive`, rounded to a
+   logical-line boundary). Older history keeps its previous width for the
+   moment (scrollback readers already accept rows of any width), and the view
+   is at the bottom anyway after a resize. Every step starts again from the
+   state before the drag, so nothing is lost or re-wrapped twice.
+2. **120 ms after the last resize event** (`RESIZE_REFLOW_DEBOUNCE_MS`) the
+   rest of the history is re-wrapped once (`Terminal.finishReflow`). The
+   result is byte-identical to a single resize with the old algorithm (tested
+   on mixed ASCII/CJK/emoji history with wrapped lines). Output that pushes
+   lines into history, ED 3 or a non-drag resize (pane split) finishes or drops
+   the pending reflow first; output that only redraws the screen (a prompt
+   redraw after SIGWINCH) becomes the new starting point for later steps.
+
+The reflow itself (`src/terminal/reflow.zig`) moves a history line that is a
+whole logical line and still fits the new width instead of copying it (one
+length compare after a short trailing-blank scan), recycles consumed row
+buffers, sizes output rows to their content and re-wraps single-row lines
+without a scratch copy. Release builds allocate scrollback rows with libc
+malloc: rows over 64 cells are bigger than a page, which the
+GeneralPurposeAllocator served with one mmap/munmap each, and that cost
+several times more than the re-wrapping. Debug and test builds keep the GPA
+for leak checks. The Vulkan side recreates the swapchain only when the size
+really changed, and waits only on the in-flight frame fences (never
+`vkDeviceWaitIdle`).
+
+`zig build bench`, 10 k lines of ~105-column ASCII history, 120×50 → N×50,
+a drag is one resize per column:
+
+| Step | Before | After |
+|---|---:|---:|
+| Full reflow 120 → 80 columns | 172–187 ms | **17 ms** |
+| Full reflow 80 → 120 columns | 64–79 ms | **5 ms** |
+| Drag 120 → 80, per resize event: avg / worst | 93 / 174 ms | **1.0 / 6.5 ms** |
+| Drag 80 → 120, per resize event: avg / worst | 66 / 94 ms | **0.5 / 0.9 ms** |
+| After the drag 120 → 80: rest of history, once | — | 20 ms |
+| After the drag 80 → 120: rest of history, once | — | 5.5 ms |
 
 ## Known limits
 
 - `yes` parses at about 8 MiB/s (about 330 ns per line, mostly clearing and
   trimming 120-column rows). That is faster than this VM's PTY delivers, but it
   is the next thing to optimise (lazy row clearing / tracked row extents).
-- Reflowing 10 k lines of scrollback takes ~0.1 s, done synchronously in the
-  resize handler. During a window drag, every intermediate size reflows.
+- The deferred full reflow (17–20 ms for 10 k lines when narrowing) still runs
+  in one go on the UI thread, once, 120 ms after a drag ends. It could be split
+  across idle frames if larger scrollbacks make it noticeable.
 - The whole swapchain image is redrawn each presented frame (the GPU only
   uploads damage). Partial presentation (`VK_KHR_incremental_present`) is not
   used.

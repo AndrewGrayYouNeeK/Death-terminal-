@@ -239,6 +239,7 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
             -1;
         const now_ms = std.time.milliTimestamp();
         if (gui.reload_at) |t| timeout = el.minTimeout(timeout, t - now_ms);
+        if (gui.reflow_at) |t| timeout = el.minTimeout(timeout, t - now_ms);
         if (chrome.toastTimeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
         if (plugins.timeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
         for (ws.panes.items) |p| {
@@ -294,6 +295,15 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
             try gui.runEffects();
             try gui.pluginEffects();
         }
+
+        // Window resize burst over: re-wrap the rest of the scrollback.
+        if (gui.reflow_at) |t| if (std.time.milliTimestamp() >= t) {
+            gui.reflow_at = null;
+            if (ws.finishReflows()) {
+                gui.touchAll();
+                gui.force_present = true;
+            }
+        };
 
         // PTY output, pane by pane.
         for (fd_panes.items, 0..) |id, i| {
@@ -408,6 +418,8 @@ const Gui = struct {
     /// Expose/resize: redraw even if the frame is unchanged.
     force_present: bool = false,
     reload_at: ?i64 = null,
+    /// When to re-wrap the full scrollback after a window resize burst.
+    reflow_at: ?i64 = null,
     /// The last pane closed (or the window close was confirmed).
     closing: bool = false,
     /// Skip writing layout.txt while a saved layout is being built.
@@ -1055,7 +1067,13 @@ const Gui = struct {
             .resize => |sz| {
                 // HiDPI: the compositor may change the scale with the size.
                 if (self.window.scale != self.fonts.scale) _ = try self.fonts.setScale(self.window.scale);
+                // While the window is dragged only the screen and the newest
+                // history are re-wrapped; the rest follows once resize events
+                // stop for RESIZE_REFLOW_DEBOUNCE_MS.
+                self.ws.live_resize = true;
                 self.fitWindow(sz.width, sz.height);
+                self.ws.live_resize = false;
+                self.reflow_at = std.time.milliTimestamp() + el.RESIZE_REFLOW_DEBOUNCE_MS;
                 try self.vk.resize(sz.width, sz.height);
                 self.force_present = true;
             },

@@ -69,6 +69,14 @@ pub const Scrollback = struct {
         try self.lines.append(.{ .buf = row, .len = trimmed(row).len });
     }
 
+    /// Rotate the ring so the oldest line is `lines.items[0]` (O(n) pointer
+    /// moves). Reflow uses it to work on `lines.items` as a plain slice.
+    pub fn linearize(self: *Scrollback) void {
+        if (self.head == 0) return;
+        std.mem.rotate(Line, self.lines.items, self.head);
+        self.head = 0;
+    }
+
     pub fn len(self: *const Scrollback) usize {
         return self.lines.items.len;
     }

@@ -222,6 +222,10 @@ pub const Workspace = struct {
     last_bar_click_tab: ?tabs_mod.TabId = null,
     /// Everything must be composed again (layout, tab or theme change).
     full: bool = true,
+    /// Set by the GUI while handling a window resize: terminals take the
+    /// cheap `resizeLive` path and the full history reflow is deferred to
+    /// `finishReflows` (run once the resize burst is over).
+    live_resize: bool = false,
     /// Children of closed panes not reaped yet.
     zombies: std.ArrayListUnmanaged(posix.pid_t) = .{},
     scratch_rects: std.ArrayList(layout.PaneRect),
@@ -334,6 +338,21 @@ pub const Workspace = struct {
         self.reap();
     }
 
+    /// Re-wrap the full history of panes resized by `live_resize` steps.
+    /// Returns true if any pane changed.
+    pub fn finishReflows(self: *Workspace) bool {
+        var any = false;
+        for (self.panes.items) |p| {
+            if (!p.term.reflowPending()) continue;
+            p.term.finishReflow() catch {};
+            p.ui.sync(p.term);
+            p.dirty = true;
+            any = true;
+        }
+        if (any) self.full = true;
+        return any;
+    }
+
     /// Collect exited children of closed panes.
     pub fn reap(self: *Workspace) void {
         if (builtin.os.tag == .windows) return;
@@ -393,7 +412,7 @@ pub const Workspace = struct {
                 const rows = @max(r.h, 1);
                 const cols = @max(r.w, 1);
                 if (rows != p.term.rows or cols != p.term.cols) {
-                    p.term.resize(rows, cols) catch {};
+                    if (self.live_resize) p.term.resizeLive(rows, cols) catch {} else p.term.resize(rows, cols) catch {};
                     p.ui.sync(p.term);
                     if (p.id == focus_id) focus_resized = true;
                 }
