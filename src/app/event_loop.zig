@@ -33,6 +33,9 @@ const win_misc = if (builtin.os.tag == .windows) @import("../platform/win_misc.z
 /// Wait this long after the last change event before reloading, so an
 /// editor's write+rename save triggers one reload.
 pub const RELOAD_DEBOUNCE_MS: i64 = 100;
+/// Quiet time after the last window resize event before the full
+/// scrollback is re-wrapped (see `Terminal.resizeLive`).
+pub const RESIZE_REFLOW_DEBOUNCE_MS: i64 = 120;
 /// How long the "config reloaded" notice stays up.
 pub const RELOADED_NOTICE_MS: i64 = 3000;
 

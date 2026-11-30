@@ -533,8 +533,12 @@ pub const VulkanRenderer = struct {
         if (!self.initialized) return error.NotInitialized;
         if (!self.gpu.enabled) return;
         const h = self.presentHandles() orelse return;
+        // Same size and a healthy swapchain: nothing to rebuild (a resize
+        // event can repeat the current size, e.g. at the end of a drag).
+        if (!self.gpu.needs_recreate and self.gpu.swapchain != null and width == self.win_w and height == self.win_h) return;
         self.win_w = width;
         self.win_h = height;
+        // Waits on the in-flight frame fences only (no vkDeviceWaitIdle).
         self.gpu.waitIdle(h);
         self.text.unbindSwapchain(h);
         self.gpu.recreate(h, width, height) catch |err| {
