@@ -32,6 +32,14 @@ fn makeYes(alloc: std.mem.Allocator, bytes: usize) ![]u8 {
     return out;
 }
 
+fn makeSeq(alloc: std.mem.Allocator, bytes: usize) ![]u8 {
+    // `seq 1 N` / short log lines: a few digits per line.
+    var out = try std.ArrayList(u8).initCapacity(alloc, bytes + 32);
+    var i: usize = 1;
+    while (out.items.len < bytes) : (i += 1) try out.writer().print("{d}\r\n", .{i});
+    return out.toOwnedSlice();
+}
+
 fn makeSgr(alloc: std.mem.Allocator, bytes: usize) ![]u8 {
     var out = try std.ArrayList(u8).initCapacity(alloc, bytes + 128);
     var i: usize = 0;
@@ -95,6 +103,7 @@ pub fn main() !void {
     const gens = .{
         .{ "ascii text", makeAscii },
         .{ "yes (y\\r\\n)", makeYes },
+        .{ "seq (short lines)", makeSeq },
         .{ "SGR colours", makeSgr },
         .{ "UTF-8 / CJK / emoji", makeUtf8 },
         .{ "cursor moves (TUI)", makeCursor },

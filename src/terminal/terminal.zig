@@ -263,6 +263,16 @@ pub const Terminal = struct {
     map: []u16,
     primary_map: []u16,
     alt_map: []u16,
+    /// Used extent of each physical row of `primary` / `alt` (indexed like
+    /// the cell buffer, not through `map`): every cell at or after this
+    /// column is exactly `Cell.init()`. Newline/scroll/erase then clear only
+    /// the used part of a row, and scrollback pushes skip the blank tail.
+    /// Writers raise it (`bumpHi`); `rowSlice`/`screenRow` hand out whole
+    /// rows and so mark them fully used.
+    hi_primary: []u16,
+    hi_alt: []u16,
+    /// Tests turn this off to compare against clearing whole rows.
+    lazy_clear: bool = true,
     /// Bumped whenever the grid is reflowed/resized; absolute line numbers
     /// from before are invalid afterwards.
     layout_gen: u32 = 0,
@@ -360,6 +370,12 @@ pub const Terminal = struct {
         errdefer allocator.free(pmap);
         const amap = try identityMap(allocator, rows);
         errdefer allocator.free(amap);
+        const hi_p = try allocator.alloc(u16, rows);
+        errdefer allocator.free(hi_p);
+        const hi_a = try allocator.alloc(u16, rows);
+        errdefer allocator.free(hi_a);
+        @memset(hi_p, 0); // buffers start all Cell.init()
+        @memset(hi_a, 0);
 
         const title = try allocator.dupe(u8, "YouNeeK Death Terminal");
         errdefer allocator.free(title);
@@ -375,6 +391,8 @@ pub const Terminal = struct {
             .map = pmap,
             .primary_map = pmap,
             .alt_map = amap,
+            .hi_primary = hi_p,
+            .hi_alt = hi_a,
             .scroll_bottom = rows - 1,
             .margin_right = cols - 1,
             .line_size = line_size,
@@ -420,6 +438,8 @@ pub const Terminal = struct {
         self.allocator.free(self.alt);
         self.allocator.free(self.primary_map);
         self.allocator.free(self.alt_map);
+        self.allocator.free(self.hi_primary);
+        self.allocator.free(self.hi_alt);
         self.allocator.free(self.tabs);
         self.allocator.free(self.line_size);
         self.allocator.free(self.title);
@@ -475,24 +495,112 @@ pub const Terminal = struct {
         return @as(usize, self.map[row]) * @as(usize, self.cols) + col;
     }
 
-    /// Cells of screen row `row` (0 = top) of the active screen.
+    /// Cells of screen row `row` (0 = top) of the active screen. The slice
+    /// is writable, so the row counts as fully used afterwards.
     pub fn screenRow(self: *const Terminal, row: u16) []Cell {
+        self.hiOf(self.buffer)[self.map[row]] = self.cols;
+        return self.rawRow(row);
+    }
+
+    /// Row cells without marking them used (internal reads / bounded writes).
+    fn rawRow(self: *const Terminal, row: u16) []Cell {
         const start = self.cellIndex(row, 0);
         return self.buffer[start .. start + self.cols];
     }
 
     pub fn getCell(self: *Terminal, row: u16, col: u16) ?*Cell {
         if (row >= self.rows or col >= self.cols) return null;
+        self.bumpHi(row, col + 1);
         return &self.buffer[self.cellIndex(row, col)];
     }
 
     pub fn setCell(self: *Terminal, row: u16, col: u16, cell: Cell) void {
         if (row >= self.rows or col >= self.cols) return;
+        self.bumpHi(row, col + 1);
         self.buffer[self.cellIndex(row, col)] = cell;
     }
 
     fn rowSlice(self: *Terminal, row: u16) []Cell {
         return self.screenRow(row);
+    }
+
+    // ------------------------------------------------------------ used extents
+
+    /// Test helper: every cell at or after a row's extent is `Cell.init()`.
+    fn extentsHold(self: *const Terminal) bool {
+        for ([_][]const Cell{ self.primary, self.alt }) |buf| {
+            const hi = self.hiOf(buf);
+            for (hi, 0..) |h, p| {
+                for (buf[p * self.cols ..][h..self.cols]) |c| if (!isInitCell(c)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn hiOf(self: *const Terminal, buf: []const Cell) []u16 {
+        return if (buf.ptr == self.alt.ptr) self.hi_alt else self.hi_primary;
+    }
+
+    fn hiRef(self: *const Terminal, row: u16) *u16 {
+        return &self.hiOf(self.buffer)[self.map[row]];
+    }
+
+    /// Cells [0, end) of `row` are about to be written.
+    fn bumpHi(self: *Terminal, row: u16, end: u16) void {
+        const h = self.hiRef(row);
+        if (h.* < end) h.* = @min(end, self.cols);
+    }
+
+    fn isInitCell(c: Cell) bool {
+        return std.meta.eql(c, Cell.init());
+    }
+
+    /// The used part of `row`; the rest is blank (`Cell.init()`).
+    fn usedRow(self: *const Terminal, row: u16) []const Cell {
+        if (!self.lazy_clear) return self.rawRow(row);
+        return self.rawRow(row)[0..self.hiRef(row).*];
+    }
+
+    /// Fill `row` with `blank`, touching only its used part when `blank`
+    /// is the default cell.
+    fn clearRow(self: *Terminal, row: u16, blank: Cell) void {
+        const h = self.hiRef(row);
+        const cells = self.rawRow(row);
+        if (self.lazy_clear and isInitCell(blank)) {
+            @memset(cells[0..h.*], blank);
+            h.* = 0;
+        } else {
+            @memset(cells, blank);
+            h.* = self.cols;
+        }
+    }
+
+    /// Fill cells [col, cols) of `row` with `blank`.
+    fn clearRowFrom(self: *Terminal, row: u16, col: u16, blank: Cell) void {
+        const h = self.hiRef(row);
+        const cells = self.rawRow(row);
+        if (self.lazy_clear and isInitCell(blank)) {
+            if (col < h.*) @memset(cells[col..h.*], blank);
+            h.* = @min(h.*, col);
+        } else {
+            @memset(cells[col..], blank);
+            h.* = self.cols;
+        }
+    }
+
+    /// Fill a whole screen buffer and set its extents to match.
+    fn fillBuffer(self: *Terminal, buf: []Cell, cell: Cell) void {
+        if (self.lazy_clear and isInitCell(cell)) {
+            const hi = self.hiOf(buf);
+            // Only rows with used cells need writing.
+            for (hi, 0..) |*h, p| {
+                if (h.* > 0) @memset(buf[p * self.cols ..][0..h.*], cell);
+                h.* = 0;
+            }
+        } else {
+            @memset(buf, cell);
+            @memset(self.hiOf(buf), self.cols);
+        }
     }
 
     /// Cell written by erase operations: blank with the current background
@@ -638,7 +746,8 @@ pub const Terminal = struct {
             // Only the ends of the segment can cut a wide pair in half.
             self.breakWideAt(self.cursor_row, col);
             self.breakWideAt(self.cursor_row, col + n - 1);
-            const dst = self.rowSlice(self.cursor_row)[col..][0..n];
+            self.bumpHi(self.cursor_row, col + n);
+            const dst = self.rawRow(self.cursor_row)[col..][0..n];
             for (dst, run[i..][0..n]) |*c, b| {
                 c.* = tmpl;
                 c.char = b;
@@ -678,7 +787,9 @@ pub const Terminal = struct {
                 // A wide char that doesn't fit in the last column: blank that
                 // column and wrap, like xterm.
                 self.breakWideAt(self.cursor_row, self.cursor_col);
-                self.buffer[self.cellIndex(self.cursor_row, @min(self.cursor_col, self.cols - 1))] = self.eraseCell();
+                const ec = @min(self.cursor_col, self.cols - 1);
+                self.bumpHi(self.cursor_row, ec + 1);
+                self.buffer[self.cellIndex(self.cursor_row, ec)] = self.eraseCell();
                 self.markWrap();
                 self.cursor_col = self.leftLimit();
                 try self.index();
@@ -696,6 +807,7 @@ pub const Terminal = struct {
 
         var cell = self.penCell(cp);
         cell.width = @intCast(w);
+        self.bumpHi(row, col + w);
         self.buffer[self.cellIndex(row, col)] = cell;
         if (w == 2) {
             var spacer = self.penCell(' ');
@@ -755,6 +867,7 @@ pub const Terminal = struct {
         if (self.cursor_col == 0) return null;
         var col = self.cursor_col - 1;
         if (self.buffer[self.cellIndex(self.cursor_row, col)].width == 0 and col > 0) col -= 1;
+        self.bumpHi(self.cursor_row, col + 1);
         return &self.buffer[self.cellIndex(self.cursor_row, col)];
     }
 
@@ -794,6 +907,7 @@ pub const Terminal = struct {
         var col = self.cursor_col - 1;
         if (self.buffer[self.cellIndex(self.cursor_row, col)].width == 0 and col > 0) col -= 1;
         if (col + 1 >= self.cols) return;
+        self.bumpHi(self.cursor_row, col + 2);
         const next = &self.buffer[self.cellIndex(self.cursor_row, col + 1)];
         if (!(next.char == ' ' or next.char == 0 or next.width == 0)) return;
         cell.width = 2;
@@ -812,6 +926,7 @@ pub const Terminal = struct {
             col = self.cursor_col - 1;
         }
         if (self.buffer[self.cellIndex(self.cursor_row, col)].width == 0 and col > 0) col -= 1;
+        self.bumpHi(self.cursor_row, col + 1);
         const cell = &self.buffer[self.cellIndex(self.cursor_row, col)];
         for (&cell.combining) |*slot| {
             if (slot.* == 0) {
@@ -824,8 +939,10 @@ pub const Terminal = struct {
     /// Repair wide pairs on one row after a bulk erase/move touched it.
     fn fixWideRow(self: *Terminal, row: u16) void {
         if (row >= self.rows) return;
+        // Wide leads and spacers are never in the blank tail.
+        const end = if (self.lazy_clear) self.hiRef(row).* else self.cols;
         var col: u16 = 0;
-        while (col < self.cols) : (col += 1) {
+        while (col < end) : (col += 1) {
             const cell = &self.buffer[self.cellIndex(row, col)];
             if (cell.width == 2) {
                 const ok = col + 1 < self.cols and self.buffer[self.cellIndex(row, col + 1)].width == 0;
@@ -862,6 +979,7 @@ pub const Terminal = struct {
 
     fn markWrap(self: *Terminal) void {
         const col = @min(self.rightLimit(), self.cols -| 1);
+        self.bumpHi(self.cursor_row, col + 1);
         self.buffer[self.cellIndex(self.cursor_row, col)].soft_wrap = true;
     }
 
@@ -1111,7 +1229,7 @@ pub const Terminal = struct {
             // History is about to change: finish a deferred resize reflow first.
             if (self.live != null) try self.finishReflow();
             var r: u16 = 0;
-            while (r < n) : (r += 1) try self.scrollback.pushLine(self.rowSlice(top + r));
+            while (r < n) : (r += 1) try self.scrollback.pushLine(self.usedRow(top + r));
         }
         // Rotate row indices: O(rows), independent of the width.
         std.mem.rotate(u16, self.map[top .. @as(usize, bottom) + 1], n);
@@ -1119,7 +1237,7 @@ pub const Terminal = struct {
         const blank = self.eraseCell();
         var r: u16 = bottom + 1 - n;
         while (r <= bottom) : (r += 1) {
-            @memset(self.rowSlice(r), blank);
+            self.clearRow(r, blank);
             self.line_size[r] = .normal;
         }
     }
@@ -1135,7 +1253,7 @@ pub const Terminal = struct {
         const blank = self.eraseCell();
         var r: u16 = top;
         while (r < top + n) : (r += 1) {
-            @memset(self.rowSlice(r), blank);
+            self.clearRow(r, blank);
             self.line_size[r] = .normal;
         }
     }
@@ -1224,7 +1342,7 @@ pub const Terminal = struct {
     // ------------------------------------------------------------ erase
 
     pub fn clear(self: *Terminal) !void {
-        @memset(self.buffer, self.eraseCell());
+        self.fillBuffer(self.buffer, self.eraseCell());
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.wrap_pending = false;
@@ -1234,16 +1352,16 @@ pub const Terminal = struct {
         const blank = self.eraseCell();
         switch (mode) {
             0 => {
-                @memset(self.rowSlice(self.cursor_row)[self.cursor_col..], blank);
+                self.clearRowFrom(self.cursor_row, self.cursor_col, blank);
                 var r = self.cursor_row + 1;
-                while (r < self.rows) : (r += 1) @memset(self.rowSlice(r), blank);
+                while (r < self.rows) : (r += 1) self.clearRow(r, blank);
             },
             1 => {
                 var r: u16 = 0;
-                while (r < self.cursor_row) : (r += 1) @memset(self.rowSlice(r), blank);
+                while (r < self.cursor_row) : (r += 1) self.clearRow(r, blank);
                 @memset(self.rowSlice(self.cursor_row)[0 .. @as(usize, self.cursor_col) + 1], blank);
             },
-            2 => @memset(self.buffer, blank),
+            2 => self.fillBuffer(self.buffer, blank),
             3 => {
                 self.dropLive();
                 self.scrollback.clear();
@@ -1255,12 +1373,11 @@ pub const Terminal = struct {
     }
 
     pub fn eraseLine(self: *Terminal, mode: u32) !void {
-        const row = self.rowSlice(self.cursor_row);
         const col = self.cursor_col;
         switch (mode) {
-            0 => @memset(row[col..], self.eraseCell()),
-            1 => @memset(row[0 .. col + 1], self.eraseCell()),
-            2 => @memset(row, self.eraseCell()),
+            0 => self.clearRowFrom(self.cursor_row, col, self.eraseCell()),
+            1 => @memset(self.rowSlice(self.cursor_row)[0 .. col + 1], self.eraseCell()),
+            2 => self.clearRow(self.cursor_row, self.eraseCell()),
             else => return,
         }
         self.wrap_pending = false;
@@ -1275,12 +1392,12 @@ pub const Terminal = struct {
             self.map = self.alt_map;
             self.alt_active = true;
         }
-        if (clear_it) @memset(self.alt, self.eraseCell());
+        if (clear_it) self.fillBuffer(self.alt, self.eraseCell());
     }
 
     fn leaveAlt(self: *Terminal, clear_it: bool) void {
         if (!self.alt_active) return;
-        if (clear_it) @memset(self.alt, self.eraseCell());
+        if (clear_it) self.fillBuffer(self.alt, self.eraseCell());
         self.buffer = self.primary;
         self.map = self.primary_map;
         self.alt_active = false;
@@ -1314,8 +1431,8 @@ pub const Terminal = struct {
         self.modes = .{ .allow_deccolm = self.allow_column_switch };
         self.cursor_shape = self.default_cursor_shape;
         resetTabs(self.tabs);
-        @memset(self.primary, Cell.init());
-        @memset(self.alt, Cell.init());
+        self.fillBuffer(self.primary, Cell.init());
+        self.fillBuffer(self.alt, Cell.init());
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.parser.reset();
@@ -1361,6 +1478,13 @@ pub const Terminal = struct {
         const new_ls = try self.allocator.alloc(LineSize, new_rows);
         errdefer self.allocator.free(new_ls);
         @memset(new_ls, .normal);
+        // New grids: extents start "fully used" (exact, but cheap enough).
+        const new_hi_p = try self.allocator.alloc(u16, new_rows);
+        errdefer self.allocator.free(new_hi_p);
+        const new_hi_a = try self.allocator.alloc(u16, new_rows);
+        errdefer self.allocator.free(new_hi_a);
+        @memset(new_hi_p, new_cols);
+        @memset(new_hi_a, new_cols);
 
         // Primary screen + scrollback: re-wrap logical lines at the new width.
         const pcur: SavedCursor = if (self.alt_active) self.saved[0] else .{ .row = self.cursor_row, .col = self.cursor_col };
@@ -1385,6 +1509,10 @@ pub const Terminal = struct {
         self.allocator.free(self.primary_map);
         self.allocator.free(self.alt_map);
         self.allocator.free(self.tabs);
+        self.allocator.free(self.hi_primary);
+        self.allocator.free(self.hi_alt);
+        self.hi_primary = new_hi_p;
+        self.hi_alt = new_hi_a;
         self.primary = re.cells;
         self.primary_map = re.map;
         self.alt = new_alt;
@@ -1845,7 +1973,7 @@ pub const Terminal = struct {
     fn decaln(self: *Terminal) void {
         var cell = Cell.init();
         cell.char = 'E';
-        @memset(self.buffer, cell);
+        self.fillBuffer(self.buffer, cell);
         self.resetLineSizes();
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -2077,7 +2205,7 @@ pub const Terminal = struct {
         self.margin_left = 0;
         self.margin_right = self.cols -| 1;
         self.resetLineSizes();
-        @memset(self.buffer, self.eraseCell());
+        self.fillBuffer(self.buffer, self.eraseCell());
         self.setCursorPos(1, 1);
     }
 
@@ -2878,4 +3006,144 @@ test "live resize: output between steps is kept; scrolling output commits first"
         try p[0].resize(20, 60);
         try std.testing.expect(!p[0].reflowPending());
     }
+}
+
+// ------------------------------------------------------------ lazy row clearing
+
+fn lazyFuzzOutput(alloc: std.mem.Allocator, seed: u64, ops: usize) ![]u8 {
+    var out = std.ArrayList(u8).init(alloc);
+    errdefer out.deinit();
+    const w = out.writer();
+    var rng = std.Random.DefaultPrng.init(seed);
+    const r = rng.random();
+    for (0..ops) |_| {
+        switch (r.uintLessThan(u8, 40)) {
+            0...9 => {
+                const n = r.uintLessThan(usize, 40);
+                for (0..n) |k| try w.writeByte(@intCast('a' + (k % 26)));
+            },
+            10, 11 => try w.writeAll("\r\n"),
+            12 => try w.writeAll("\n"),
+            13 => try w.writeAll(switch (r.uintLessThan(u8, 5)) {
+                0 => "日本",
+                1 => "😀",
+                2 => "e\u{301}",
+                3 => "\u{1F1FA}\u{1F1F8}",
+                else => "👩\u{200D}💻",
+            }),
+            14 => try w.print("\x1b[{d};{d}H", .{ r.uintLessThan(u8, 14) + 1, r.uintLessThan(u8, 34) + 1 }),
+            15 => try w.print("\x1b[{d}G", .{r.uintLessThan(u8, 34) + 1}),
+            16 => try w.print("\x1b[{d}`", .{r.uintLessThan(u8, 34) + 1}),
+            17 => try w.print("\x1b[{d}C", .{r.uintLessThan(u8, 10)}),
+            18 => try w.writeAll("\t"),
+            19 => try w.print("\x1b[{d}K", .{r.uintLessThan(u8, 3)}),
+            20 => try w.print("\x1b[{d}J", .{r.uintLessThan(u8, 4)}),
+            21 => try w.print("\x1b[{d}@", .{r.uintLessThan(u8, 6)}),
+            22 => try w.print("\x1b[{d}P", .{r.uintLessThan(u8, 6)}),
+            23 => try w.print("\x1b[{d}X", .{r.uintLessThan(u8, 6)}),
+            24 => try w.print("\x1b[{d}L", .{r.uintLessThan(u8, 4)}),
+            25 => try w.print("\x1b[{d}M", .{r.uintLessThan(u8, 4)}),
+            26 => try w.print("\x1b[{d}S", .{r.uintLessThan(u8, 4)}),
+            27 => try w.print("\x1b[{d}T", .{r.uintLessThan(u8, 4)}),
+            28 => {
+                const top = r.uintLessThan(u8, 6) + 1;
+                try w.print("\x1b[{d};{d}r", .{ top, top + r.uintLessThan(u8, 8) });
+            },
+            29 => try w.writeAll("\x1b[r"),
+            30 => try w.print("\x1b[4{d}m", .{r.uintLessThan(u8, 8)}), // background colour: BCE
+            31 => try w.writeAll("\x1b[0m"),
+            32 => try w.writeAll(if (r.boolean()) "\x1b[?1049h" else "\x1b[?1049l"),
+            33 => try w.writeAll(if (r.boolean()) "\x1b[4h" else "\x1b[4l"), // insert mode
+            34 => try w.writeAll(if (r.boolean()) "\x1b[?7l" else "\x1b[?7h"), // autowrap
+            35 => try w.writeAll(if (r.boolean()) "\x1b[?69h\x1b[5;25s" else "\x1b[?69l"), // left/right margins
+            36 => try w.writeAll(if (r.uintLessThan(u8, 8) == 0) "\x1b#8" else "\x1b[1;31;4mX\x1b[24m "),
+            37 => try w.writeAll(if (r.uintLessThan(u8, 10) == 0) "\x1bc" else "\x1bM"), // RIS (rare) / reverse index
+            38 => try w.writeAll("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\"),
+            else => try w.writeAll("\x1b[2J\x1b[H"),
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+fn expectSameScreenAndHistory(a: *const Terminal, b: *const Terminal) !void {
+    const t = std.testing;
+    try t.expectEqual(b.rows, a.rows);
+    try t.expectEqual(b.cols, a.cols);
+    try t.expectEqual(b.cursor_row, a.cursor_row);
+    try t.expectEqual(b.cursor_col, a.cursor_col);
+    try t.expectEqual(b.alt_active, a.alt_active);
+    for ([_][2][]const Cell{ .{ a.primary, b.primary }, .{ a.alt, b.alt } }) |pair| {
+        // Compare in screen order (maps are identical: same operations).
+        for (pair[0], pair[1]) |x, y| try t.expect(std.meta.eql(x, y));
+    }
+    try t.expectEqual(b.scrollback.len(), a.scrollback.len());
+    try t.expectEqual(b.scrollback.total, a.scrollback.total);
+    for (0..b.scrollback.len()) |i| {
+        const x = a.scrollback.getLine(i).?;
+        const y = b.scrollback.getLine(i).?;
+        try t.expectEqual(y.len, x.len);
+        for (x, y) |cx, cy| try t.expect(std.meta.eql(cx, cy));
+    }
+}
+
+test "lazy row clearing matches eager clearing (fuzz: erase/BCE, jumps, wide chars, regions, margins, alt screen, IL/DL/ICH/DCH, resize)" {
+    const alloc = std.testing.allocator;
+    for (0..12) |seed| {
+        var lazy = try Terminal.initBuffer(alloc, 14, 34, 200);
+        defer lazy.deinit();
+        var eager = try Terminal.initBuffer(alloc, 14, 34, 200);
+        defer eager.deinit();
+        eager.lazy_clear = false;
+        @memset(eager.hi_primary, eager.cols);
+        @memset(eager.hi_alt, eager.cols);
+        for (0..40) |round| {
+            const data = try lazyFuzzOutput(alloc, seed * 1000 + round, 60);
+            defer alloc.free(data);
+            try lazy.processOutput(data);
+            try eager.processOutput(data);
+            try std.testing.expect(lazy.extentsHold());
+            try expectSameScreenAndHistory(&lazy, &eager);
+            if (round % 13 == 12) {
+                // Resize (reflow) both, alternating live and full.
+                const c: u16 = if (lazy.cols == 34) 21 else 34;
+                if (round % 2 == 0) {
+                    try lazy.resizeLive(14, c);
+                    try eager.resizeLive(14, c);
+                    try lazy.finishReflow();
+                    try eager.finishReflow();
+                } else {
+                    try lazy.resize(14, c);
+                    try eager.resize(14, c);
+                }
+                try std.testing.expect(lazy.extentsHold());
+                try expectSameScreenAndHistory(&lazy, &eager);
+            }
+        }
+    }
+}
+
+test "lazy row clearing: yes-style flood clears and pushes only used cells" {
+    var term = try Terminal.initBuffer(std.testing.allocator, 5, 40, 100);
+    defer term.deinit();
+    try term.processOutput("\x1b[44m" ++ "b" ** 40 ++ "\x1b[0m\r\n"); // full-width coloured row
+    for (0..20) |_| try term.processOutput("y\r\n");
+    try std.testing.expect(term.extentsHold());
+    // Every visible row but the last holds just "y"; extents reflect that.
+    for (0..4) |r| {
+        try std.testing.expectEqual(@as(u21, 'y'), term.rawRow(@intCast(r))[0].char);
+        try std.testing.expect(term.hiRef(@intCast(r)).* <= 1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), term.scrollback.getLine(term.scrollback.len() - 1).?.len);
+    // BCE: a scroll with a coloured background fills the whole new row.
+    try term.processOutput("\x1b[41m\n\x1b[0m");
+    for (term.rawRow(4)) |c| try std.testing.expectEqual(color.indexed(1), c.bg_color);
+    try std.testing.expect(term.extentsHold());
+    // EL with the default background after a jump keeps earlier text.
+    try term.processOutput("\x1b[1;1Habcdef\x1b[1;3H\x1b[K");
+    try std.testing.expectEqual(@as(u21, 'b'), term.rawRow(0)[1].char);
+    try std.testing.expectEqual(@as(u21, ' '), term.rawRow(0)[2].char);
+    try std.testing.expect(term.extentsHold());
+    // A combining mark on a blank cell reached by a cursor jump.
+    try term.processOutput("\x1b[2;30H\u{301}");
+    try std.testing.expect(term.extentsHold());
 }

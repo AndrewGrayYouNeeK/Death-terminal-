@@ -164,9 +164,14 @@ a drag is one resize per column:
 
 ## Known limits
 
-- `yes` parses at about 8 MiB/s (about 330 ns per line, mostly clearing and
-  trimming 120-column rows). That is faster than this VM's PTY delivers, but it
-  is the next thing to optimise (lazy row clearing / tracked row extents).
+- Short-line floods: each screen row tracks how far it has been written
+  (`hi_primary` / `hi_alt` in terminal.zig; cells past it are exactly blank).
+  Newline, scroll and default-background erases clear only that used part,
+  and a row pushed into scrollback is copied only up to it. Erases with a
+  coloured background (BCE) still fill the whole row. `yes` went from
+  8 MiB/s to ~38–40 MiB/s, `seq` from 22 to 72 MiB/s, and cursor-move TUI
+  output from 36 to 55 MiB/s. The rest of a `yes` line is now per-line
+  bookkeeping (parser, scrollback ring slot), not memory traffic.
 - The deferred full reflow (17–20 ms for 10 k lines when narrowing) still runs
   in one go on the UI thread, once, 120 ms after a drag ends. It could be split
   across idle frames if larger scrollbacks make it noticeable.
