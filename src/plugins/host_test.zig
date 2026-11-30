@@ -449,6 +449,10 @@ test "timers, commands, bindings, themes and notifications" {
     h.tick(now + 1);
     h.tick(now + 150);
     h.tick(now + 300);
+    // A delay until the next `every(100)` tick, not a timestamp; treating
+    // it as one made poll() spin with a 0 ms timeout (idle busy loop).
+    const wait = h.nextDeadline(now + 300).?;
+    try t.expect(wait > 0 and wait <= 100);
     var ticks: []const u8 = "";
     var once: []const u8 = "";
     for (h.segments.items) |s| {

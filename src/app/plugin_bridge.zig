@@ -386,8 +386,8 @@ pub const Bridge = struct {
 
     pub fn timeout(self: *const Bridge, now_ms: i64) ?i64 {
         const h = self.host orelse return null;
-        const d = h.nextDeadline(now_ms) orelse return null;
-        return @max(d - now_ms, 0);
+        // Already a delay (ms from `now_ms`), not an absolute time.
+        return h.nextDeadline(now_ms);
     }
 
     pub fn tick(self: *Bridge, now_ms: i64) void {
