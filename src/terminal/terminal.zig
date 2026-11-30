@@ -239,6 +239,16 @@ const MAX_LINKS = 4096;
 const MAX_LINK_LEN = 2048;
 const MAX_TITLE_LEN = 1024;
 
+/// Allocator for scrollback rows. A row of more than 64 cells is bigger
+/// than a page, which the GeneralPurposeAllocator serves with one mmap and
+/// munmap each; that made a 10k-line reflow ~5x slower than the reflow
+/// itself. Release builds with libc use malloc for rows. Debug and test
+/// builds keep the caller's allocator, so leak checking still covers them.
+fn rowAllocator(a: std.mem.Allocator) std.mem.Allocator {
+    if (builtin.link_libc and builtin.mode != .Debug and !builtin.is_test) return std.heap.c_allocator;
+    return a;
+}
+
 /// Terminal represents the core terminal emulator functionality
 pub const Terminal = struct {
     allocator: std.mem.Allocator,
@@ -370,7 +380,7 @@ pub const Terminal = struct {
             .line_size = line_size,
             .tabs = tabs,
             .parser = ansi_parser.Parser.init(allocator),
-            .scrollback = scrollback_mod.Scrollback.init(allocator, scrollback_lines),
+            .scrollback = scrollback_mod.Scrollback.init(rowAllocator(allocator), scrollback_lines),
             .initialized = true,
             .title = title,
             .cwd_uri = cwd,
@@ -1423,7 +1433,7 @@ pub const Terminal = struct {
         const used = usedRows(self.primary, self.primary_map, self.rows, self.cols, cur_row);
         self.scrollback.linearize();
         const hist = self.scrollback.lines.items;
-        var rf = reflow.Reflower.init(self.allocator, new_cols);
+        var rf = reflow.Reflower.init(self.scrollback.allocator, new_cols);
         defer rf.deinit();
         // History buffers are consumed as we go; on failure drop what is left.
         errdefer self.scrollback.clear();
@@ -1582,7 +1592,7 @@ pub const Terminal = struct {
         const screen = try alloc.alloc(Cell, cells_n);
         errdefer alloc.free(screen);
         const tail = try alloc.dupe(scrollback_mod.Line, lines.items[lv.head_len..]);
-        for (lv.tail) |l| alloc.free(l.buf);
+        for (lv.tail) |l| self.scrollback.allocator.free(l.buf);
         alloc.free(lv.tail);
         alloc.free(lv.screen);
         lines.shrinkRetainingCapacity(lv.head_len);
@@ -1601,7 +1611,7 @@ pub const Terminal = struct {
             if (self.liveChanged(lv, cur_row, cur_col)) try self.rebaseLive(cur_row, cur_col) else {
                 // Drop the previous step's re-wrapped tail.
                 const lines = &self.scrollback.lines;
-                for (lines.items[lv.head_len..]) |l| alloc.free(l.buf);
+                for (lines.items[lv.head_len..]) |l| self.scrollback.allocator.free(l.buf);
                 lines.shrinkRetainingCapacity(lv.head_len);
             }
         } else try self.beginLive(cur_row, cur_col);
@@ -1610,7 +1620,7 @@ pub const Terminal = struct {
         lv.last = last;
 
         const used = usedRows(lv.screen, null, lv.rows, lv.cols, lv.cur_row);
-        var rf = reflow.Reflower.init(alloc, new_cols);
+        var rf = reflow.Reflower.init(self.scrollback.allocator, new_cols);
         defer rf.deinit();
         const res = try rf.run(.{
             .hist = lv.tail,
@@ -1633,8 +1643,8 @@ pub const Terminal = struct {
     pub fn finishReflow(self: *Terminal) !void {
         const lv = self.live orelse return;
         defer self.dropLive();
-        const alloc = self.allocator;
         const sb = &self.scrollback;
+        const alloc = sb.allocator; // rows and the line list belong to the scrollback
         const head = sb.lines.items[0..lv.head_len];
         var rf = reflow.Reflower.init(alloc, self.cols);
         defer rf.deinit();
@@ -1662,7 +1672,7 @@ pub const Terminal = struct {
     /// Forget the live-resize source (the scrollback is left as it is).
     fn dropLive(self: *Terminal) void {
         const lv = self.live orelse return;
-        for (lv.tail) |l| self.allocator.free(l.buf);
+        for (lv.tail) |l| self.scrollback.allocator.free(l.buf);
         self.allocator.free(lv.tail);
         self.allocator.free(lv.screen);
         self.allocator.free(lv.last);
@@ -1673,9 +1683,10 @@ pub const Terminal = struct {
     /// `reflowPrimary` is tested against (tests only).
     fn reflowPrimaryLegacy(self: *Terminal, new_rows: u16, new_cols: u16, cur_row: u16, cur_col: u16) !Reflowed {
         const alloc = self.allocator;
+        const row_alloc = self.scrollback.allocator; // rows end up in the scrollback
         var out_rows = std.ArrayList([]Cell).init(alloc);
         defer {
-            for (out_rows.items) |row| alloc.free(row);
+            for (out_rows.items) |row| row_alloc.free(row);
             out_rows.deinit();
         }
         var logical = std.ArrayList(Cell).init(alloc);
@@ -1721,7 +1732,7 @@ pub const Terminal = struct {
             if (cursor_off) |off| pending_cursor = off;
             if (wrapped and phys + 1 < total_phys) continue;
             const line_start_row = out_rows.items.len;
-            const pos = try rewrapLine(alloc, &out_rows, logical.items, new_cols, pending_cursor, pending_top);
+            const pos = try rewrapLine(row_alloc, &out_rows, logical.items, new_cols, pending_cursor, pending_top);
             if (pending_cursor != null) {
                 cursor_abs = line_start_row + pos.row;
                 cursor_col_out = pos.col;
