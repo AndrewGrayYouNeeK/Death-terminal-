@@ -2,7 +2,7 @@
   <img src="site/logo.png" width="160" height="160" alt="YouNeeK Death Terminal logo">
 </p>
 
-# YouNeeK Death Terminal
+# YouNeeK™ Death Terminal™
 
 **The terminal that is both fast and smart without becoming a browser.**
 
