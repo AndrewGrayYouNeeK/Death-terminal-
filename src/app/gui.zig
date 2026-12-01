@@ -86,7 +86,6 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
 
     var pace = el.Pacer{
         .frame_ns = el.frameNs(cfg.max_fps),
-        .read_budget = @as(usize, cfg.read_budget_kb) * 1024,
     };
 
     el.installBindings(cfg);
@@ -101,6 +100,7 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
     // `ws` so the readers (stopped with their panes) are gone first.
     var term_lock = try pty_reader.Lock.init();
     defer term_lock.deinit();
+    term_lock.budget.store(@as(usize, cfg.read_budget_kb) * 1024, .monotonic);
 
     var ws = Workspace.init(a);
     defer ws.deinit();
@@ -1981,7 +1981,7 @@ const Gui = struct {
         _ = self.fontsChangedAndLoad(old, next);
         self.vk.setPresentMode(renderer.PresentMode.parse(next.present_mode) orelse .fifo);
         self.pace.frame_ns = el.frameNs(next.max_fps);
-        self.pace.read_budget = @as(usize, next.read_budget_kb) * 1024;
+        self.term_lock.budget.store(@as(usize, next.read_budget_kb) * 1024, .monotonic);
         el.installBindings(next);
         self.travel.apply(next);
         self.voice.apply(next.ai_voice_enabled, next.ai_voice_id, next.ai_voice_model);

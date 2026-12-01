@@ -57,7 +57,7 @@ They apply live on reload.
 | `present_mode` | `fifo` | `fifo` (vsync), `mailbox` (low-latency vsync, no tearing), `immediate` (no vsync, may tear), `fifo_relaxed`; `vsync` is an alias for `fifo`. If the surface doesn't support the mode: mailbox → immediate → fifo, immediate → mailbox → fifo. The chosen mode is logged at startup. |
 | `vsync` | — | `true` = `fifo`, `false` = `mailbox` |
 | `max_fps` | `120` | Upper bound on redraws per second while output streams; `0` = only the present mode limits it |
-| `read_budget_kb` | `1024` | PTY bytes parsed per batch before input/drawing get a turn (16–65536); there is also a fixed ~8 ms time budget |
+| `read_budget_kb` | `1024` | Most PTY bytes a pane's reader thread parses per lock hold (16–65536); a hold also ends after 2 ms or as soon as the GUI wants the lock |
 
 Set `DT_PERF_STATS=1` to print frames presented, unchanged frames skipped,
 loop wakeups and PTY bytes/batches when the GUI exits.

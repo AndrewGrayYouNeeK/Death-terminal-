@@ -40,6 +40,12 @@ pub const Lock = struct {
     /// `mutex.lock`, so the GUI can join a reader while holding the lock).
     released: Atomic(u32) = Atomic(u32).init(0),
     gui_held: bool = false,
+    /// Readers sleeping on `gui_wants` or `released`. Wakes are skipped
+    /// when it is 0, so an idle GUI wake-up costs no futex calls.
+    waiters: Atomic(u32) = Atomic(u32).init(0),
+    /// Most bytes a reader parses in one hold (`read_budget_kb`), on top
+    /// of the `hold_ns` time cap.
+    budget: Atomic(usize) = Atomic(usize).init(1024 * 1024),
     /// Readers → GUI: some pane has output pending or exited.
     wake: io.Wake,
 
@@ -64,7 +70,7 @@ pub const Lock = struct {
         self.gui_held = false;
         self.gui_wants.store(0, .seq_cst);
         self.mutex.unlock();
-        Futex.wake(&self.gui_wants, std.math.maxInt(u32));
+        if (self.waiters.load(.seq_cst) != 0) Futex.wake(&self.gui_wants, std.math.maxInt(u32));
         self.bumpReleased();
     }
 
@@ -74,7 +80,16 @@ pub const Lock = struct {
 
     fn bumpReleased(self: *Lock) void {
         _ = self.released.fetchAdd(1, .seq_cst);
-        Futex.wake(&self.released, 1);
+        if (self.waiters.load(.seq_cst) != 0) Futex.wake(&self.released, 1);
+    }
+
+    /// Sleep while `*word == expect`. Registering in `waiters` before the
+    /// futex re-checks the value means a waker that saw `waiters == 0`
+    /// changed the word first, so the wait returns at once.
+    fn sleep(self: *Lock, word: *const Atomic(u32), expect: u32) void {
+        _ = self.waiters.fetchAdd(1, .seq_cst);
+        Futex.timedWait(word, expect, wait_ns) catch {};
+        _ = self.waiters.fetchSub(1, .seq_cst);
     }
 
     /// Reader: take the lock unless `stop` is set (then false).
@@ -82,7 +97,7 @@ pub const Lock = struct {
         while (true) {
             if (stop.load(.acquire)) return false;
             if (self.gui_wants.load(.seq_cst) != 0) {
-                Futex.timedWait(&self.gui_wants, 1, wait_ns) catch {};
+                self.sleep(&self.gui_wants, 1);
                 continue;
             }
             const seen = self.released.load(.seq_cst);
@@ -92,7 +107,7 @@ pub const Lock = struct {
                 self.unlockReader();
                 continue;
             }
-            Futex.timedWait(&self.released, seen, wait_ns) catch {};
+            self.sleep(&self.released, seen);
         }
     }
 
@@ -198,9 +213,9 @@ pub const Reader = struct {
                     };
                     parsed += end - off;
                     off = end;
-                    if (off < n and self.mustYield(t0)) break :hold;
+                    if (off < n and self.mustYield(t0, parsed)) break :hold;
                 }
-                if (self.mustYield(t0)) break :hold;
+                if (self.mustYield(t0, parsed)) break :hold;
                 // Buffer done and time left: read more without unlocking.
                 const more = self.readSome() orelse {
                     eof = true;
@@ -226,9 +241,10 @@ pub const Reader = struct {
         }
     }
 
-    fn mustYield(self: *Reader, t0: i128) bool {
+    fn mustYield(self: *Reader, t0: i128, parsed: usize) bool {
         if (self.lock.gui_wants.load(.monotonic) != 0) return true;
         if (self.stop.load(.monotonic)) return true;
+        if (parsed >= self.lock.budget.load(.monotonic)) return true;
         return std.time.nanoTimestamp() - t0 >= hold_ns;
     }
 

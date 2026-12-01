@@ -634,7 +634,6 @@ pub fn nowNs() u64 {
 pub const Pacer = struct {
     /// Minimum time between presents (0 = uncapped).
     frame_ns: u64,
-    read_budget: usize,
     last_present: u64 = 0,
     frames: u64 = 0,
     skipped: u64 = 0,
@@ -696,7 +695,7 @@ pub const Pacer = struct {
 };
 
 test "pacer frame gap histogram" {
-    var p = Pacer{ .frame_ns = 0, .read_budget = 1 };
+    var p = Pacer{ .frame_ns = 0 };
     p.drawn(1 * std.time.ns_per_ms);
     var t: u64 = 1 * std.time.ns_per_ms;
     for (0..99) |_| {
@@ -716,13 +715,13 @@ test "pacer frame gap histogram" {
 }
 
 test "pacer waits for the next frame slot" {
-    var p = Pacer{ .frame_ns = 10 * std.time.ns_per_ms, .read_budget = 1 };
+    var p = Pacer{ .frame_ns = 10 * std.time.ns_per_ms };
     p.presented(100 * std.time.ns_per_ms);
     try std.testing.expect(!p.due(104 * std.time.ns_per_ms));
     try std.testing.expectEqual(@as(i32, 6), p.msUntilNext(104 * std.time.ns_per_ms));
     try std.testing.expect(p.due(110 * std.time.ns_per_ms));
     try std.testing.expectEqual(@as(i32, 0), p.msUntilNext(111 * std.time.ns_per_ms));
-    var u = Pacer{ .frame_ns = 0, .read_budget = 1 };
+    var u = Pacer{ .frame_ns = 0 };
     try std.testing.expect(u.due(0));
 }
 
