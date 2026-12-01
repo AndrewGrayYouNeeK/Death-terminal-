@@ -5,6 +5,7 @@ const gpu_present = @import("gpu_present.zig");
 const text = @import("text_renderer.zig");
 const frame_mod = @import("frame.zig");
 const Atlas = @import("../font/atlas.zig").Atlas;
+const Fonts = @import("../font/fonts.zig").Fonts;
 const pipeline_mod = @import("pipeline.zig");
 
 const Handles = gpu_present.Handles;
@@ -61,6 +62,21 @@ const CmdPushConstantsFn = *const fn (vk.VkCommandBuffer, vk.VkPipelineLayout, v
 const SLOTS = gpu_present.MAX_FRAMES_IN_FLIGHT;
 const Rect = @import("../font/atlas.zig").Rect;
 
+/// One atlas image on the GPU (text coverage R8, or colour RGBA).
+const GpuAtlas = struct {
+    image: vk.VkImage = null,
+    mem: vk.VkDeviceMemory = null,
+    view: vk.VkImageView = null,
+    uploaded: bool = false,
+    /// Side length and generation of the CPU atlas it mirrors.
+    size: u32 = 0,
+    gen: u32 = 0,
+    format: vk.raw.VkFormat = vk.raw.VK_FORMAT_R8_UNORM,
+};
+
+/// Most regions one frame uploads (per atlas: its dirty list).
+const MAX_REGIONS = Atlas.max_dirty;
+
 /// GPU glyph atlas + graphics pipeline that draws terminal cells into a
 /// swapchain image with one instanced draw. Instance data lives in a CPU
 /// mirror updated from the frame's damage ranges; each frame-in-flight slot
@@ -72,9 +88,9 @@ pub const TextPipeline = struct {
     format: vk.VkFormat = vk.VK_FORMAT_B8G8R8A8_SRGB,
     extent: vk.VkExtent2D = .{ .width = 0, .height = 0 },
 
-    atlas_image: vk.VkImage = null,
-    atlas_mem: vk.VkDeviceMemory = null,
-    atlas_view: vk.VkImageView = null,
+    /// Text coverage (R8) and colour glyphs (RGBA).
+    gray: GpuAtlas = .{},
+    color: GpuAtlas = .{},
     sampler: vk.VkSampler = null,
     dsl: vk.VkDescriptorSetLayout = null,
     desc_pool: vk.VkDescriptorPool = null,
@@ -98,11 +114,8 @@ pub const TextPipeline = struct {
     last_upload: u32 = 0,
     views: []vk.VkImageView = &.{},
     framebuffers: []vk.VkFramebuffer = &.{},
-    atlas_uploaded: bool = false,
-    /// Side length and generation of the atlas currently on the GPU.
-    atlas_size: u32 = 0,
-    atlas_gen: u32 = 0,
-    atlas_format: vk.raw.VkFormat = vk.raw.VK_FORMAT_R8G8B8A8_UNORM,
+    /// Atlas bytes copied by the last frame (stats/tests).
+    last_atlas_bytes: usize = 0,
     staging_buf: [SLOTS]vk.VkBuffer = .{null} ** SLOTS,
     staging_mem: [SLOTS]vk.VkDeviceMemory = .{null} ** SLOTS,
     staging_size: [SLOTS]usize = .{0} ** SLOTS,
@@ -364,33 +377,57 @@ pub const TextPipeline = struct {
 
     /// True when the next frame needs more instance capacity or a new atlas
     /// image; both require the GPU to be idle (prepare).
-    pub fn needsIdle(self: *const TextPipeline, fr: *const frame_mod.Frame, atlas: *const Atlas) bool {
+    pub fn needsIdle(self: *const TextPipeline, fr: *const frame_mod.Frame, fonts: *const Fonts) bool {
         const want = @min(fr.quads.items.len, text.MAX_INSTANCES);
-        return want > self.inst_cap or self.atlas_image == null or self.atlas_size != atlas.size;
+        return want > self.inst_cap or
+            self.gray.image == null or self.gray.size != fonts.atlas.size or
+            self.color.image == null or self.color.size != fonts.color_atlas.size;
     }
 
     /// Grow instance buffers / re-create the atlas image. GPU must be idle.
-    pub fn prepare(self: *TextPipeline, h: Handles, fr: *const frame_mod.Frame, atlas: *const Atlas) !void {
+    pub fn prepare(self: *TextPipeline, h: Handles, fr: *const frame_mod.Frame, fonts: *const Fonts) !void {
         const want: u32 = @intCast(@min(fr.quads.items.len, text.MAX_INSTANCES));
         if (want > self.inst_cap) try self.growInstances(h, want);
-        if (self.atlas_image == null or self.atlas_size != atlas.size) {
-            self.destroyAtlasImage(h);
-            try self.createAtlasImage(h, atlas.size);
+        var changed = false;
+        inline for (.{ .{ &self.gray, &fonts.atlas }, .{ &self.color, &fonts.color_atlas } }) |pair| {
+            if (pair[0].image == null or pair[0].size != pair[1].size) {
+                self.destroyImage(h, pair[0]);
+                try self.createImage(h, pair[0], pair[1]);
+                changed = true;
+            }
+        }
+        if (changed) {
+            self.destroyStaging(h);
             try self.writeDescriptor(h);
         }
     }
 
-    /// Record glyph uploads (dirty region, or everything after a reset or
-    /// re-create) into this frame's command buffer, before the render pass.
-    pub fn recordAtlasUpload(self: *TextPipeline, h: Handles, slot: u32, cmd: vk.VkCommandBuffer, atlas: *Atlas) !void {
-        const full = self.atlas_gen != atlas.generation or !self.atlas_uploaded;
-        const region: ?Rect = if (full) .{ .x = 0, .y = 0, .w = atlas.size, .h = atlas.size } else atlas.takeDirty();
-        if (full) _ = atlas.takeDirty();
-        self.atlas_gen = atlas.generation;
-        const r = region orelse return;
-        if (r.w == 0 or r.h == 0) return;
-        try self.uploadRegion(h, slot, cmd, atlas, r);
-        self.atlas_uploaded = true;
+    /// Record glyph uploads for both atlases (their dirty rects, or the
+    /// whole image after a reset or re-create) into this frame's command
+    /// buffer, before the render pass: one staging buffer, one copy
+    /// command per atlas.
+    pub fn recordAtlasUpload(self: *TextPipeline, h: Handles, slot: u32, cmd: vk.VkCommandBuffer, fonts: *Fonts) !void {
+        var plans: [2]Plan = undefined;
+        var total: usize = 0;
+        inline for (.{ .{ &self.gray, &fonts.atlas }, .{ &self.color, &fonts.color_atlas } }, 0..) |pair, i| {
+            plans[i] = planUpload(pair[0], pair[1], total);
+            total = plans[i].end;
+        }
+        self.last_atlas_bytes = total;
+        if (total == 0) return;
+        try self.ensureStaging(h, slot, total);
+        const map = self.vkMapMemory orelse return error.MissingMap;
+        var mapped: ?*anyopaque = null;
+        if (map(h.device, self.staging_mem[slot], 0, total, 0, &mapped) != vk.VK_SUCCESS) return error.MapFailed;
+        const dst = @as([*]u8, @ptrCast(mapped.?))[0..total];
+        inline for (.{ &fonts.atlas, &fonts.color_atlas }, 0..) |atlas, i| plans[i].pack(atlas, dst);
+        if (self.vkUnmapMemory) |unmap| unmap(h.device, self.staging_mem[slot]);
+        inline for (.{ &self.gray, &self.color }, 0..) |g, i| {
+            if (plans[i].len > 0) {
+                try self.copyRegions(slot, cmd, g, &plans[i]);
+                g.uploaded = true;
+            }
+        }
     }
 
     /// Upload the slot's pending instances and record the render pass.
@@ -427,7 +464,7 @@ pub const TextPipeline = struct {
         scissor.extent = self.extent;
         if (self.vkCmdSetScissor) |set| set(cmd, 0, 1, @ptrCast(&scissor));
 
-        if (self.atlas_image == null or self.inst_buf[slot] == null) {
+        if (self.gray.image == null or self.color.image == null or self.inst_buf[slot] == null) {
             end_rp(cmd);
             return;
         }
@@ -435,7 +472,7 @@ pub const TextPipeline = struct {
         if (self.vkCmdBindDescriptorSets) |bind| {
             bind(cmd, vk.raw.VK_PIPELINE_BIND_POINT_GRAPHICS, self.pipeline_layout, 0, 1, @ptrCast(&self.desc_set), 0, null);
         }
-        const pc = text.pushConstants(self.extent.width, self.extent.height, self.atlas_size, self.srgbTarget());
+        const pc = text.pushConstants(self.extent.width, self.extent.height, self.gray.size, self.color.size, self.srgbTarget());
         if (self.vkCmdPushConstants) |push| push(cmd, self.pipeline_layout, vk.raw.VK_SHADER_STAGE_VERTEX_BIT, 0, @sizeOf(text.PushConstants), &pc);
         const zero: vk.raw.VkDeviceSize = 0;
         if (self.vkCmdBindVertexBuffers) |bind| {
@@ -530,31 +567,45 @@ pub const TextPipeline = struct {
         self.sampler = sampler;
     }
 
-    fn destroyAtlasImage(self: *TextPipeline, h: Handles) void {
-        if (self.atlas_view != null) {
-            if (self.vkDestroyImageView) |d| d(h.device, self.atlas_view, null);
-            self.atlas_view = null;
-        }
-        if (self.atlas_image != null) {
-            if (self.vkDestroyImage) |d| d(h.device, self.atlas_image, null);
-            self.atlas_image = null;
-        }
-        if (self.atlas_mem != null) {
-            if (self.vkFreeMemory) |d| d(h.device, self.atlas_mem, null);
-            self.atlas_mem = null;
-        }
+    fn destroyAtlasImages(self: *TextPipeline, h: Handles) void {
+        self.destroyImage(h, &self.gray);
+        self.destroyImage(h, &self.color);
         self.destroyStaging(h);
-        self.atlas_size = 0;
-        self.atlas_uploaded = false;
     }
 
-    fn createAtlasImage(self: *TextPipeline, h: Handles, size: u32) !void {
-        // Sample colour emoji in the same space the swapchain blends in.
-        self.atlas_format = if (self.srgbTarget()) vk.raw.VK_FORMAT_R8G8B8A8_SRGB else vk.raw.VK_FORMAT_R8G8B8A8_UNORM;
+    fn destroyImage(self: *TextPipeline, h: Handles, g: *GpuAtlas) void {
+        if (g.view != null) {
+            if (self.vkDestroyImageView) |d| d(h.device, g.view, null);
+            g.view = null;
+        }
+        if (g.image != null) {
+            if (self.vkDestroyImage) |d| d(h.device, g.image, null);
+            g.image = null;
+        }
+        if (g.mem != null) {
+            if (self.vkFreeMemory) |d| d(h.device, g.mem, null);
+            g.mem = null;
+        }
+        g.size = 0;
+        g.uploaded = false;
+    }
+
+    fn createImage(self: *TextPipeline, h: Handles, g: *GpuAtlas, atlas: *const Atlas) !void {
+        // Text coverage is linear (R8 UNORM). Colour glyphs are stored as
+        // straight-alpha sRGB: on an sRGB swapchain the sampler decodes them
+        // to linear and the shader premultiplies after, so emoji keep their
+        // colours and edges in the space the swapchain blends in.
+        g.format = if (atlas.format == .gray)
+            vk.raw.VK_FORMAT_R8_UNORM
+        else if (self.srgbTarget())
+            vk.raw.VK_FORMAT_R8G8B8A8_SRGB
+        else
+            vk.raw.VK_FORMAT_R8G8B8A8_UNORM;
+        const size = atlas.size;
         var img_info = std.mem.zeroes(vk.raw.VkImageCreateInfo);
         img_info.sType = vk.raw.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         img_info.imageType = vk.raw.VK_IMAGE_TYPE_2D;
-        img_info.format = self.atlas_format;
+        img_info.format = g.format;
         img_info.extent = .{ .width = size, .height = size, .depth = 1 };
         img_info.mipLevels = 1;
         img_info.arrayLayers = 1;
@@ -567,20 +618,20 @@ pub const TextPipeline = struct {
         const create_img = self.vkCreateImage orelse return error.MissingCreateImage;
         var image: vk.VkImage = null;
         if (create_img(h.device, &img_info, null, &image) != vk.VK_SUCCESS or image == null) return error.CreateAtlasImageFailed;
-        self.atlas_image = image;
+        g.image = image;
 
         var reqs = std.mem.zeroes(vk.raw.VkMemoryRequirements);
         (self.vkGetImageMemoryRequirements orelse return error.MissingImgReqs)(h.device, image, &reqs);
         const mem_type = try self.findMemory(h, reqs.memoryTypeBits, vk.raw.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, vk.raw.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        self.atlas_mem = try self.allocMemory(h, reqs.size, mem_type);
+        g.mem = try self.allocMemory(h, reqs.size, mem_type);
         const bind_img = self.vkBindImageMemory orelse return error.MissingBindImage;
-        if (bind_img(h.device, image, self.atlas_mem, 0) != vk.VK_SUCCESS) return error.BindAtlasFailed;
+        if (bind_img(h.device, image, g.mem, 0) != vk.VK_SUCCESS) return error.BindAtlasFailed;
 
         var view_info = std.mem.zeroes(vk.raw.VkImageViewCreateInfo);
         view_info.sType = vk.raw.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         view_info.image = image;
         view_info.viewType = vk.raw.VK_IMAGE_VIEW_TYPE_2D;
-        view_info.format = self.atlas_format;
+        view_info.format = g.format;
         view_info.subresourceRange = .{
             .aspectMask = vk.raw.VK_IMAGE_ASPECT_COLOR_BIT,
             .baseMipLevel = 0,
@@ -591,9 +642,9 @@ pub const TextPipeline = struct {
         const create_view = self.vkCreateImageView orelse return error.MissingImageView;
         var view: vk.VkImageView = null;
         if (create_view(h.device, &view_info, null, &view) != vk.VK_SUCCESS or view == null) return error.CreateAtlasViewFailed;
-        self.atlas_view = view;
-
-        self.atlas_size = size;
+        g.view = view;
+        g.size = size;
+        g.uploaded = false;
     }
 
     fn destroyStaging(self: *TextPipeline, h: Handles) void {
@@ -612,78 +663,77 @@ pub const TextPipeline = struct {
         self.staging_size[slot] = 0;
     }
 
-    /// Copy atlas region `r` through the slot's staging buffer (tightly
-    /// packed, grown on demand) into the image, inside `cmd`.
-    fn uploadRegion(self: *TextPipeline, h: Handles, slot: u32, cmd: vk.VkCommandBuffer, atlas: *const Atlas, r_in: Rect) !void {
-        // A fresh (UNDEFINED) image must be fully initialised: copy it all.
-        const fresh = !self.atlas_uploaded;
-        const r: Rect = if (fresh) .{ .x = 0, .y = 0, .w = atlas.size, .h = atlas.size } else r_in;
-        const bytes = @as(usize, r.w) * r.h * 4;
-        if (self.staging_size[slot] < bytes) {
-            self.freeStaging(h, slot);
-            const size = @max(bytes, 256 * 1024);
-            try self.createHostBuffer(h, size, vk.raw.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &self.staging_buf[slot], &self.staging_mem[slot]);
-            self.staging_size[slot] = size;
-        }
-        const map = self.vkMapMemory orelse return error.MissingMap;
-        var mapped: ?*anyopaque = null;
-        if (map(h.device, self.staging_mem[slot], 0, bytes, 0, &mapped) != vk.VK_SUCCESS) return error.MapFailed;
-        const dst = @as([*]u8, @ptrCast(mapped.?))[0..bytes];
-        const row_bytes = @as(usize, r.w) * 4;
-        var y: u32 = 0;
-        while (y < r.h) : (y += 1) {
-            const off = (@as(usize, r.y + y) * atlas.size + r.x) * 4;
-            @memcpy(dst[y * row_bytes ..][0..row_bytes], atlas.pixels[off..][0..row_bytes]);
-        }
-        if (self.vkUnmapMemory) |unmap| unmap(h.device, self.staging_mem[slot]);
+    fn ensureStaging(self: *TextPipeline, h: Handles, slot: u32, bytes: usize) !void {
+        if (self.staging_size[slot] >= bytes) return;
+        self.freeStaging(h, slot);
+        const size = @max(bytes, 256 * 1024);
+        try self.createHostBuffer(h, size, vk.raw.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &self.staging_buf[slot], &self.staging_mem[slot]);
+        self.staging_size[slot] = size;
+    }
 
+    /// Record the copies of one atlas's packed regions (staging → image).
+    fn copyRegions(self: *TextPipeline, slot: u32, cmd: vk.VkCommandBuffer, g: *GpuAtlas, plan: *const Plan) !void {
+        // A fresh (UNDEFINED) image is copied whole (planUpload made sure).
+        const fresh = !g.uploaded;
         // Earlier frames may still sample the atlas: the barrier orders this
         // copy after their fragment work (same queue, submission order).
         const barrier_fn = self.vkCmdPipelineBarrier orelse return error.MissingBarrier;
         const old_layout: vk.raw.VkImageLayout = if (fresh) vk.raw.VK_IMAGE_LAYOUT_UNDEFINED else vk.raw.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        var to_dst = imageBarrier(self.atlas_image, old_layout, vk.raw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, if (fresh) 0 else vk.raw.VK_ACCESS_SHADER_READ_BIT, vk.raw.VK_ACCESS_TRANSFER_WRITE_BIT);
+        var to_dst = imageBarrier(g.image, old_layout, vk.raw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, if (fresh) 0 else vk.raw.VK_ACCESS_SHADER_READ_BIT, vk.raw.VK_ACCESS_TRANSFER_WRITE_BIT);
         barrier_fn(cmd, vk.raw.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | vk.raw.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.raw.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, @ptrCast(&to_dst));
 
-        var region = std.mem.zeroes(vk.raw.VkBufferImageCopy);
-        region.bufferOffset = 0;
-        region.bufferRowLength = r.w;
-        region.bufferImageHeight = r.h;
-        region.imageSubresource.aspectMask = vk.raw.VK_IMAGE_ASPECT_COLOR_BIT;
-        region.imageSubresource.layerCount = 1;
-        region.imageOffset = .{ .x = @intCast(r.x), .y = @intCast(r.y), .z = 0 };
-        region.imageExtent = .{ .width = r.w, .height = r.h, .depth = 1 };
-        (self.vkCmdCopyBufferToImage orelse return error.MissingCopy)(cmd, self.staging_buf[slot], self.atlas_image, vk.raw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, @ptrCast(&region));
+        var regions: [MAX_REGIONS]vk.raw.VkBufferImageCopy = undefined;
+        for (plan.rects[0..plan.len], plan.offsets[0..plan.len], 0..) |r, off, i| {
+            var region = std.mem.zeroes(vk.raw.VkBufferImageCopy);
+            region.bufferOffset = off;
+            region.bufferRowLength = r.w;
+            region.bufferImageHeight = r.h;
+            region.imageSubresource.aspectMask = vk.raw.VK_IMAGE_ASPECT_COLOR_BIT;
+            region.imageSubresource.layerCount = 1;
+            region.imageOffset = .{ .x = @intCast(r.x), .y = @intCast(r.y), .z = 0 };
+            region.imageExtent = .{ .width = r.w, .height = r.h, .depth = 1 };
+            regions[i] = region;
+        }
+        (self.vkCmdCopyBufferToImage orelse return error.MissingCopy)(cmd, self.staging_buf[slot], g.image, vk.raw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, @intCast(plan.len), &regions);
 
-        var to_shader = imageBarrier(self.atlas_image, vk.raw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.raw.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.raw.VK_ACCESS_TRANSFER_WRITE_BIT, vk.raw.VK_ACCESS_SHADER_READ_BIT);
+        var to_shader = imageBarrier(g.image, vk.raw.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.raw.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.raw.VK_ACCESS_TRANSFER_WRITE_BIT, vk.raw.VK_ACCESS_SHADER_READ_BIT);
         barrier_fn(cmd, vk.raw.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.raw.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, null, 0, null, 1, @ptrCast(&to_shader));
     }
 
     fn writeDescriptor(self: *TextPipeline, h: Handles) !void {
-        var image_info = std.mem.zeroes(vk.raw.VkDescriptorImageInfo);
-        image_info.sampler = self.sampler;
-        image_info.imageView = self.atlas_view;
-        image_info.imageLayout = vk.raw.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        var write = std.mem.zeroes(vk.raw.VkWriteDescriptorSet);
-        write.sType = vk.raw.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet = self.desc_set;
-        write.dstBinding = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = vk.raw.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = @ptrCast(&image_info);
-        (self.vkUpdateDescriptorSets orelse return error.MissingUpdateDesc)(h.device, 1, @ptrCast(&write), 0, null);
+        var infos: [2]vk.raw.VkDescriptorImageInfo = undefined;
+        var writes: [2]vk.raw.VkWriteDescriptorSet = undefined;
+        inline for (.{ &self.gray, &self.color }, 0..) |g, i| {
+            infos[i] = std.mem.zeroes(vk.raw.VkDescriptorImageInfo);
+            infos[i].sampler = self.sampler;
+            infos[i].imageView = g.view;
+            infos[i].imageLayout = vk.raw.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            writes[i] = std.mem.zeroes(vk.raw.VkWriteDescriptorSet);
+            writes[i].sType = vk.raw.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = self.desc_set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = vk.raw.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i].pImageInfo = @ptrCast(&infos[i]);
+        }
+        (self.vkUpdateDescriptorSets orelse return error.MissingUpdateDesc)(h.device, 2, &writes, 0, null);
     }
 
     fn createDescriptors(self: *TextPipeline, h: Handles) !void {
-        var binding = std.mem.zeroes(vk.raw.VkDescriptorSetLayoutBinding);
-        binding.binding = 0;
-        binding.descriptorType = vk.raw.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        binding.descriptorCount = 1;
-        binding.stageFlags = vk.raw.VK_SHADER_STAGE_FRAGMENT_BIT;
+        // binding 0: text coverage atlas, binding 1: colour atlas.
+        var bindings: [2]vk.raw.VkDescriptorSetLayoutBinding = undefined;
+        for (&bindings, 0..) |*binding, i| {
+            binding.* = std.mem.zeroes(vk.raw.VkDescriptorSetLayoutBinding);
+            binding.binding = @intCast(i);
+            binding.descriptorType = vk.raw.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            binding.descriptorCount = 1;
+            binding.stageFlags = vk.raw.VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
 
         var layout_info = std.mem.zeroes(vk.raw.VkDescriptorSetLayoutCreateInfo);
         layout_info.sType = vk.raw.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        layout_info.bindingCount = 1;
-        layout_info.pBindings = @ptrCast(&binding);
+        layout_info.bindingCount = bindings.len;
+        layout_info.pBindings = &bindings;
         var dsl: vk.VkDescriptorSetLayout = null;
         if ((self.vkCreateDescriptorSetLayout orelse return error.MissingDsl)(h.device, &layout_info, null, &dsl) != vk.VK_SUCCESS or dsl == null) {
             return error.CreateDslFailed;
@@ -692,7 +742,7 @@ pub const TextPipeline = struct {
 
         var pool_size = std.mem.zeroes(vk.raw.VkDescriptorPoolSize);
         pool_size.type = vk.raw.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        pool_size.descriptorCount = 1;
+        pool_size.descriptorCount = 2;
         var pool_info = std.mem.zeroes(vk.raw.VkDescriptorPoolCreateInfo);
         pool_info.sType = vk.raw.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         pool_info.maxSets = 1;
@@ -938,7 +988,7 @@ pub const TextPipeline = struct {
             if (self.vkDestroySampler) |d| d(h.device, self.sampler, null);
             self.sampler = null;
         }
-        self.destroyAtlasImage(h);
+        self.destroyAtlasImages(h);
     }
 
     fn createHostBuffer(self: *TextPipeline, h: Handles, bytes: usize, usage: u32, buf_out: *vk.VkBuffer, mem_out: *vk.VkDeviceMemory) !void {
@@ -999,6 +1049,78 @@ fn pickMemory(props: vk.raw.VkPhysicalDeviceMemoryProperties, type_filter: u32, 
         }
     }
     return null;
+}
+
+/// Where one atlas's dirty regions go in the frame's staging buffer.
+const Plan = struct {
+    rects: [MAX_REGIONS]Rect = undefined,
+    offsets: [MAX_REGIONS]usize = undefined,
+    len: usize = 0,
+    bpp: u32 = 1,
+    /// Staging offset just past this plan.
+    end: usize = 0,
+
+    fn pack(self: *const Plan, atlas: *const Atlas, dst: []u8) void {
+        for (self.rects[0..self.len], self.offsets[0..self.len]) |r, off| {
+            const row_bytes = @as(usize, r.w) * self.bpp;
+            var y: u32 = 0;
+            while (y < r.h) : (y += 1) {
+                const src = (@as(usize, r.y + y) * atlas.size + r.x) * self.bpp;
+                @memcpy(dst[off + y * row_bytes ..][0..row_bytes], atlas.pixels[src..][0..row_bytes]);
+            }
+        }
+    }
+};
+
+/// Regions of `atlas` the GPU copy `g` lacks (consumes the dirty list).
+/// Whole image after a re-create or reset. Offsets start at `base`,
+/// 4-byte aligned as Vulkan requires for buffer→image copies.
+fn planUpload(g: *GpuAtlas, atlas: *Atlas, base: usize) Plan {
+    var p = Plan{ .bpp = atlas.bpp, .end = base };
+    const full = g.gen != atlas.generation or !g.uploaded;
+    g.gen = atlas.generation;
+    const dirty = atlas.takeDirty();
+    if (full) {
+        p.rects[0] = .{ .x = 0, .y = 0, .w = atlas.size, .h = atlas.size };
+        p.len = 1;
+    } else {
+        for (dirty) |r| {
+            if (r.w == 0 or r.h == 0) continue;
+            p.rects[p.len] = r;
+            p.len += 1;
+        }
+    }
+    var off = base;
+    for (p.rects[0..p.len], 0..) |r, i| {
+        off = std.mem.alignForward(usize, off, 4);
+        p.offsets[i] = off;
+        off += @as(usize, r.w) * r.h * p.bpp;
+    }
+    p.end = off;
+    return p;
+}
+
+test "upload plan packs dirty rects, whole image when fresh" {
+    var a = try Atlas.init(std.testing.allocator, .gray, 64, 64);
+    defer a.deinit();
+    var g = GpuAtlas{};
+    const p0 = planUpload(&g, &a, 0);
+    try std.testing.expectEqual(@as(usize, 1), p0.len);
+    try std.testing.expectEqual(@as(usize, 64 * 64), p0.end);
+    g.uploaded = true;
+    a.writeAlpha(.{ .x = 1, .y = 1, .w = 3, .h = 2 }, &([_]u8{9} ** 6));
+    a.writeAlpha(.{ .x = 40, .y = 40, .w = 2, .h = 2 }, &([_]u8{7} ** 4));
+    const p = planUpload(&g, &a, 6);
+    try std.testing.expectEqual(@as(usize, 2), p.len);
+    try std.testing.expectEqual(@as(usize, 8), p.offsets[0]);
+    try std.testing.expectEqual(@as(usize, 16), p.offsets[1]);
+    try std.testing.expectEqual(@as(usize, 20), p.end);
+    var buf: [32]u8 = undefined;
+    p.pack(&a, &buf);
+    try std.testing.expectEqualSlices(u8, &([_]u8{9} ** 6), buf[8..14]);
+    try std.testing.expectEqualSlices(u8, &([_]u8{7} ** 4), buf[16..20]);
+    // Nothing new: nothing to copy.
+    try std.testing.expectEqual(@as(usize, 0), planUpload(&g, &a, 0).len);
 }
 
 fn imageBarrier(image: vk.VkImage, old_layout: vk.raw.VkImageLayout, new_layout: vk.raw.VkImageLayout, src_access: vk.raw.VkAccessFlags, dst_access: vk.raw.VkAccessFlags) vk.raw.VkImageMemoryBarrier {

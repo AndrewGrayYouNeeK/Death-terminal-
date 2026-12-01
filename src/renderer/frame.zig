@@ -127,6 +127,9 @@ const FrameKey = struct {
     cell_w: u32 = 0,
     cell_h: u32 = 0,
     epoch: u32 = 0,
+    raster_gen: u32 = 0,
+    fallback_gen: u32 = 0,
+    glyph_scale: f32 = 1,
     reverse_video: bool = false,
     selection_bg: u32 = 0,
     selection_fg: u32 = 0,
@@ -147,10 +150,19 @@ const CursorKey = struct {
 const RowCache = struct {
     bg: std.ArrayListUnmanaged(Quad) = .{},
     fg: std.ArrayListUnmanaged(Quad) = .{},
+    /// Glyph handles the row's quads sample; pinned in the atlas so they
+    /// are never evicted while this row is retained.
+    pins: std.ArrayListUnmanaged(u32) = .{},
 
     fn deinit(self: *RowCache, a: std.mem.Allocator) void {
         self.bg.deinit(a);
         self.fg.deinit(a);
+        self.pins.deinit(a);
+    }
+
+    fn unpinAll(self: *RowCache, fonts: *Fonts) void {
+        for (self.pins.items) |h| fonts.unpin(h);
+        self.pins.clearRetainingCapacity();
     }
 };
 
@@ -180,6 +192,11 @@ pub const Frame = struct {
     rows_rebuilt: usize = 0,
 
     cache: std.ArrayListUnmanaged(RowCache) = .{},
+    /// Pins taken with this `Fonts.epoch`; after a reset (or a font swap)
+    /// the old pins are void and are dropped without unpinning.
+    pin_epoch: u32 = 0,
+    /// Pins of the row being rebuilt.
+    new_pins: std.ArrayListUnmanaged(u32) = .{},
     prev_cells: std.ArrayListUnmanaged(Cell) = .{},
     prev_marks: std.ArrayListUnmanaged(Mark) = .{},
     overlay: std.ArrayListUnmanaged(Quad) = .{},
@@ -201,6 +218,7 @@ pub const Frame = struct {
         const a = self.allocator;
         self.quads.deinit();
         self.glyphs.deinit();
+        self.new_pins.deinit(a);
         for (self.cache.items) |*c| c.deinit(a);
         self.cache.deinit(a);
         self.prev_cells.deinit(a);
@@ -233,6 +251,11 @@ pub const Frame = struct {
     fn buildOnce(self: *Frame, fonts: *Fonts, cells: []const Cell, rows: u16, cols: u16, cursor_row: u16, cursor_col: u16, view: View) !void {
         const a = self.allocator;
         const m = fonts.metrics;
+        fonts.beginFrame();
+        if (self.pin_epoch != fonts.epoch) {
+            for (self.cache.items) |*c| c.pins.clearRetainingCapacity();
+            self.pin_epoch = fonts.epoch;
+        }
         const cursor_on = view.cursor_visible and (view.blink_on or !view.cursor_blink) and cursor_row < rows and cursor_col < cols;
         const cur = CursorKey{
             .on = cursor_on,
@@ -247,7 +270,10 @@ pub const Frame = struct {
             .cols = cols,
             .cell_w = m.cell_w,
             .cell_h = m.cell_h,
-            .epoch = fonts.atlas.epoch,
+            .epoch = fonts.epoch,
+            .raster_gen = fonts.raster_gen,
+            .fallback_gen = fonts.fallback_gen,
+            .glyph_scale = fonts.glyph_scale,
             .reverse_video = view.reverse_video,
             .selection_bg = view.selection_bg,
             .selection_fg = view.selection_fg,
@@ -260,12 +286,16 @@ pub const Frame = struct {
             // Keep the row buffers' capacity: a full rebuild (resize, zoom,
             // atlas reset) should not pay for re-allocating every row.
             if (self.cache.items.len > rows) {
-                for (self.cache.items[rows..]) |*c| c.deinit(a);
+                for (self.cache.items[rows..]) |*c| {
+                    c.unpinAll(fonts);
+                    c.deinit(a);
+                }
                 self.cache.shrinkRetainingCapacity(rows);
             }
             for (self.cache.items) |*c| {
                 c.bg.clearRetainingCapacity();
                 c.fg.clearRetainingCapacity();
+                c.unpinAll(fonts);
             }
             if (self.cache.items.len < rows) try self.cache.appendNTimes(a, .{}, rows - self.cache.items.len);
             try self.prev_cells.resize(a, n);
@@ -381,11 +411,35 @@ pub const Frame = struct {
     }
 
     fn buildRow(self: *Frame, fonts: *Fonts, line: []const Cell, row: u16, cols: u16, cur: CursorKey, view: View) !void {
-        const a = self.allocator;
         const rc = &self.cache.items[row];
+        self.new_pins.clearRetainingCapacity();
+        // On error the new pins are released and the row keeps its old ones
+        // (the caller invalidates or retries the whole frame).
+        errdefer {
+            for (self.new_pins.items) |h| fonts.unpin(h);
+            self.new_pins.clearRetainingCapacity();
+        }
+        try self.fillRow(fonts, rc, line, row, cols, cur, view);
+        // Pin the new glyphs before releasing the old ones: a glyph the row
+        // keeps never drops to zero references.
+        rc.unpinAll(fonts);
+        std.mem.swap(std.ArrayListUnmanaged(u32), &rc.pins, &self.new_pins);
+    }
+
+    fn addPin(self: *Frame, fonts: *Fonts, g: fonts_mod.Glyph) !void {
+        const h = g.handle();
+        if (h == @import("../font/atlas.zig").none) return;
+        try self.new_pins.append(self.allocator, h);
+        fonts.pin(h);
+    }
+
+    fn fillRow(self: *Frame, fonts: *Fonts, rc: *RowCache, line: []const Cell, row: u16, cols: u16, cur: CursorKey, view: View) !void {
+        const a = self.allocator;
         rc.bg.clearRetainingCapacity();
         rc.fg.clearRetainingCapacity();
         const m = fonts.metrics;
+        // Cached glyphs are drawn scaled while a zoom is settling.
+        const k = fonts.glyph_scale;
         const cw: f32 = @floatFromInt(m.cell_w);
         const ch: f32 = @floatFromInt(m.cell_h);
         const y = @as(f32, @floatFromInt(row)) * ch;
@@ -429,11 +483,12 @@ pub const Frame = struct {
             const fg = markedColors(cell, view, at, markAt(view, cols, row, p.col)).fg;
             const g = p.glyph;
             if (g.rect.w == 0 or g.rect.h == 0) continue;
+            try self.addPin(fonts, g);
             try rc.fg.append(a, .{
-                .x = @as(f32, @floatFromInt(p.col)) * cw * x_mul + @as(f32, @floatFromInt(g.left + p.dx)),
-                .y = y + @as(f32, @floatFromInt(g.top - p.dy)),
-                .w = @as(f32, @floatFromInt(g.rect.w)) * x_mul,
-                .h = @as(f32, @floatFromInt(g.rect.h)) * y_mul,
+                .x = @as(f32, @floatFromInt(p.col)) * cw * x_mul + @as(f32, @floatFromInt(g.left + p.dx)) * k,
+                .y = y + @as(f32, @floatFromInt(g.top - p.dy)) * k,
+                .w = @as(f32, @floatFromInt(g.rect.w)) * x_mul * k,
+                .h = @as(f32, @floatFromInt(g.rect.h)) * y_mul * k,
                 .u = @floatFromInt(g.rect.x),
                 .v = @floatFromInt(g.rect.y),
                 .uw = @floatFromInt(g.rect.w),
@@ -472,7 +527,8 @@ pub const Frame = struct {
                             else => box.sprite_dashed,
                         };
                         const g = try fonts.sprite(sp, span);
-                        try rc.fg.append(a, .{ .x = x, .y = y, .w = @floatFromInt(g.rect.w), .h = @floatFromInt(g.rect.h), .u = @floatFromInt(g.rect.x), .v = @floatFromInt(g.rect.y), .uw = @floatFromInt(g.rect.w), .vh = @floatFromInt(g.rect.h), .rgb = uc, .kind = .mono });
+                        try self.addPin(fonts, g);
+                        try rc.fg.append(a, .{ .x = x, .y = y, .w = @as(f32, @floatFromInt(g.rect.w)) * k, .h = @as(f32, @floatFromInt(g.rect.h)) * k, .u = @floatFromInt(g.rect.x), .v = @floatFromInt(g.rect.y), .uw = @floatFromInt(g.rect.w), .vh = @floatFromInt(g.rect.h), .rgb = uc, .kind = .mono });
                     },
                 }
             }

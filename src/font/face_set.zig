@@ -50,7 +50,7 @@ pub const Bitmap = struct {
     left: i32 = 0,
     top: i32 = 0,
     colored: bool = false,
-    /// Coverage (w*h) or premultiplied RGBA (w*h*4) when `colored`.
+    /// Coverage (w*h) or straight-alpha RGBA (w*h*4) when `colored`.
     data: []const u8 = &.{},
 };
 
@@ -95,6 +95,14 @@ pub const FaceSet = struct {
     family_name: []const u8 = bundled.family,
     /// codepoint → fallback face (no_face = nothing covers it).
     fallback_map: std.AutoHashMapUnmanaged(u32, u16) = .{},
+    /// Unicode block (+ emoji flag) → the fallback face that last served
+    /// it. New code points in the block try that face before anything
+    /// else, so a CJK or emoji screen resolves without system lookups.
+    block_map: std.AutoHashMapUnmanaged(u32, u16) = .{},
+    /// A lookup was deferred because the font index is still loading.
+    fallback_pending: bool = false,
+    /// Counters (tests/bench).
+    lookups: struct { block_hits: u64 = 0, system: u64 = 0 } = .{},
     px: f32 = 14,
     line_height: f32 = 1.0,
     metrics: Metrics = undefined,
@@ -120,6 +128,9 @@ pub const FaceSet = struct {
         }
         if (self.faces.items.len == 0) try self.loadBundled();
         try self.applySize();
+        // macOS/Windows: index system fonts in the background so the first
+        // fallback lookup does not scan font files on the UI thread.
+        discovery.prewarm();
         return self;
     }
 
@@ -127,6 +138,7 @@ pub const FaceSet = struct {
         self.clearFaces();
         self.faces.deinit(self.allocator);
         self.fallback_map.deinit(self.allocator);
+        self.block_map.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.scratch2.deinit(self.allocator);
         _ = c.FT_Done_FreeType(self.lib);
@@ -142,6 +154,7 @@ pub const FaceSet = struct {
         }
         self.faces.clearRetainingCapacity();
         self.fallback_map.clearRetainingCapacity();
+        self.block_map.clearRetainingCapacity();
     }
 
     pub fn pointsToPx(pt: f32, scale: f32) f32 {
@@ -240,6 +253,19 @@ pub const FaceSet = struct {
         if (f.hb) |h| c.hb_ft_font_set_load_flags(h, @intCast(loadFlags(f.*)));
     }
 
+    /// Cell metrics at `px` without re-sizing anything (zoom preview):
+    /// sizes the primary face, measures, and restores it.
+    pub fn metricsAt(self: *FaceSet, px_in: f32) Metrics {
+        const px = std.math.clamp(px_in, 5, 200);
+        if (px == self.px) return self.metrics;
+        const f = self.faces.items[self.primary[0]];
+        if (f.fixed) return self.metrics;
+        _ = c.FT_Set_Char_Size(f.ft, 0, @intFromFloat(@round(px * 64)), 72, 72);
+        const m = computeMetrics(f.ft, px, self.line_height);
+        _ = c.FT_Set_Char_Size(f.ft, 0, @intFromFloat(@round(self.px * 64)), 72, 72);
+        return m;
+    }
+
     fn applySize(self: *FaceSet) !void {
         for (self.faces.items) |*f| self.sizeFace(f);
         self.metrics = computeMetrics(self.faces.items[self.primary[0]].ft, self.px, self.line_height);
@@ -335,12 +361,42 @@ pub const FaceSet = struct {
     fn fallbackFor(self: *FaceSet, cp: u21, emoji: bool) u16 {
         const key: u32 = @as(u32, cp) | (@as(u32, @intFromBool(emoji)) << 24);
         if (self.fallback_map.get(key)) |f| return f;
-        const f = self.findFallback(cp, emoji) catch no_face;
+        const bkey = discovery.blockOf(cp) | (@as(u32, @intFromBool(emoji)) << 16);
+        if (self.block_map.get(bkey)) |bf| {
+            if (self.hasGlyph(bf, cp)) {
+                self.lookups.block_hits += 1;
+                self.fallback_map.put(self.allocator, key, bf) catch {};
+                return bf;
+            }
+        }
+        const f = self.findFallback(cp, emoji) catch |err| switch (err) {
+            // Font index still loading (macOS/Windows): draw the missing
+            // box for now, look again once it is ready.
+            error.Pending => {
+                self.fallback_pending = true;
+                return no_face;
+            },
+            else => no_face,
+        };
         self.fallback_map.put(self.allocator, key, f) catch {};
+        if (f != no_face) self.block_map.put(self.allocator, bkey, f) catch {};
         return f;
     }
 
-    fn findFallback(self: *FaceSet, cp: u21, emoji: bool) !u16 {
+    /// True once after deferred lookups can be retried (the font index is
+    /// ready). Forgets the misses recorded meanwhile.
+    pub fn pollFallback(self: *FaceSet) bool {
+        if (!self.fallback_pending or !discovery.indexReady()) return false;
+        self.fallback_pending = false;
+        var it = self.fallback_map.iterator();
+        var drop = std.ArrayList(u32).init(self.allocator);
+        defer drop.deinit();
+        while (it.next()) |e| if (e.value_ptr.* == no_face) drop.append(e.key_ptr.*) catch {};
+        for (drop.items) |k| _ = self.fallback_map.remove(k);
+        return true;
+    }
+
+    fn findFallback(self: *FaceSet, cp: u21, emoji: bool) anyerror!u16 {
         // Already-loaded fallbacks first (cheap, keeps the chain short).
         for (self.faces.items, 0..) |f, i| {
             const idx: u16 = @intCast(i);
@@ -349,6 +405,7 @@ pub const FaceSet = struct {
             if (self.hasGlyph(idx, cp)) return idx;
         }
         if (!self.use_fontconfig) return no_face;
+        self.lookups.system += 1;
         var m = (try discovery.findForCodepoint(self.allocator, cp, emoji)) orelse {
             if (emoji) return self.findFallback(cp, false);
             return no_face;
@@ -469,6 +526,11 @@ pub const FaceSet = struct {
                 const th: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(bh)) * k))));
                 try self.scratch.resize(self.allocator, tw * th * 4);
                 resampleRgba(self.scratch2.items, bw, bh, self.scratch.items, tw, th);
+                // FreeType hands out premultiplied BGRA (and resampling must
+                // stay premultiplied). The colour atlas stores straight
+                // alpha so the GPU can decode sRGB first and premultiply
+                // after: no darkened or shifted emoji edges.
+                unpremultiply(self.scratch.items);
                 return .{
                     .w = tw,
                     .h = th,
@@ -482,6 +544,22 @@ pub const FaceSet = struct {
         }
     }
 };
+
+/// Premultiplied RGBA → straight alpha, in place.
+pub fn unpremultiply(px: []u8) void {
+    var i: usize = 0;
+    while (i + 3 < px.len) : (i += 4) {
+        const a: u32 = px[i + 3];
+        if (a == 0 or a == 255) continue;
+        inline for (0..3) |ch| px[i + ch] = @intCast(@min(255, (@as(u32, px[i + ch]) * 255 + a / 2) / a));
+    }
+}
+
+test "unpremultiply restores straight colour" {
+    var px = [_]u8{ 64, 32, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0 };
+    unpremultiply(&px);
+    try std.testing.expectEqualSlices(u8, &.{ 128, 64, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0 }, &px);
+}
 
 /// Area-averaging resample of premultiplied RGBA (downscale; also works
 /// for mild upscales).

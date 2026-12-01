@@ -185,13 +185,13 @@ pub fn main() !void {
         var soft = try software.SoftwareRenderer.init(alloc, term.cols, term.rows, .{ .w = cell.w, .h = cell.h });
         defer soft.deinit();
         var timer = try Timer.start();
-        for (0..iters / 4) |_| soft.render(&fr, &fonts.atlas);
+        for (0..iters / 4) |_| soft.render(&fr, &fonts);
         try report(out, "software raster, full", timer.read(), iters / 4);
         timer.reset();
         for (0..iters) |i| {
             grid[(i % term.rows) * term.cols].char = @intCast('a' + i % 26);
             try fr.build(&fonts, grid, term.rows, term.cols, term.cursor_row, term.cursor_col, view);
-            soft.renderDamage(&fr, &fonts.atlas);
+            soft.renderDamage(&fr, &fonts);
         }
         try report(out, "software raster, 1 dirty row (incl. build)", timer.read(), iters);
     }

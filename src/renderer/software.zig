@@ -4,6 +4,7 @@
 const std = @import("std");
 const frame_mod = @import("frame.zig");
 const Atlas = @import("../font/atlas.zig").Atlas;
+const Fonts = @import("../font/fonts.zig").Fonts;
 
 pub const View = frame_mod.View;
 pub const cellColors = frame_mod.cellColors;
@@ -49,9 +50,9 @@ pub const SoftwareRenderer = struct {
         @memset(self.pixels, 0xFF000000);
     }
 
-    pub fn render(self: *SoftwareRenderer, fr: *const frame_mod.Frame, atlas: *const Atlas) void {
+    pub fn render(self: *SoftwareRenderer, fr: *const frame_mod.Frame, fonts: *const Fonts) void {
         @memset(self.pixels, 0xFF000000 | (fr.clear & 0xFFFFFF));
-        for (fr.quads.items) |q| self.drawQuad(q, atlas, 0, self.height);
+        for (fr.quads.items) |q| self.drawQuad(q, fonts, 0, self.height);
         self.dirty = true;
         self.damage_y = .{ 0, self.height };
         self.valid = true;
@@ -60,13 +61,13 @@ pub const SoftwareRenderer = struct {
     /// Re-rasterise only the row bands the last `Frame.build` changed
     /// (plus the old/new overlay). Falls back to `render` on full damage.
     /// `damage_y` gets the touched pixel rows (empty when nothing changed).
-    pub fn renderDamage(self: *SoftwareRenderer, fr: *const frame_mod.Frame, atlas: *const Atlas) void {
-        if (!self.valid or fr.full_damage) return self.render(fr, atlas);
+    pub fn renderDamage(self: *SoftwareRenderer, fr: *const frame_mod.Frame, fonts: *const Fonts) void {
+        if (!self.valid or fr.full_damage) return self.render(fr, fonts);
         self.damage_y = .{ 0, 0 };
         if (!fr.changed) return;
         const rows = fr.dirty_rows.items.len;
         const ch: f32 = @floatFromInt(@max(fr.key.cell_h, 1));
-        var band_dirty = self.allocator.alloc(bool, rows) catch return self.render(fr, atlas);
+        var band_dirty = self.allocator.alloc(bool, rows) catch return self.render(fr, fonts);
         defer self.allocator.free(band_dirty);
         @memcpy(band_dirty, fr.dirty_rows.items);
         for (fr.overlay_px) |maybe| if (maybe) |rect| {
@@ -89,11 +90,11 @@ pub const SoftwareRenderer = struct {
             const y1: u32 = if (e == rows) self.height else @min(self.height, @as(u32, @intFromFloat(@as(f32, @floatFromInt(e)) * ch)));
             @memset(self.pixels[@as(usize, y0) * self.width .. @as(usize, y1) * self.width], clear_px);
             var k = r;
-            while (k < e) : (k += 1) for (fr.rowQuads(k).bg) |q| self.drawQuad(q, atlas, y0, y1);
+            while (k < e) : (k += 1) for (fr.rowQuads(k).bg) |q| self.drawQuad(q, fonts, y0, y1);
             // Glyphs may overhang into neighbouring rows.
             k = if (r > 0) r - 1 else 0;
-            while (k < @min(e + 1, rows)) : (k += 1) for (fr.rowQuads(k).fg) |q| self.drawQuad(q, atlas, y0, y1);
-            for (fr.overlayQuads()) |q| self.drawQuad(q, atlas, y0, y1);
+            while (k < @min(e + 1, rows)) : (k += 1) for (fr.rowQuads(k).fg) |q| self.drawQuad(q, fonts, y0, y1);
+            for (fr.overlayQuads()) |q| self.drawQuad(q, fonts, y0, y1);
             if (self.damage_y[1] == 0) self.damage_y[0] = y0;
             self.damage_y[1] = y1;
             r = e;
@@ -101,13 +102,19 @@ pub const SoftwareRenderer = struct {
         self.dirty = true;
     }
 
-    fn drawQuad(self: *SoftwareRenderer, q: frame_mod.Quad, atlas: *const Atlas, clip_y0: u32, clip_y1: u32) void {
+    fn drawQuad(self: *SoftwareRenderer, q: frame_mod.Quad, fonts: *const Fonts, clip_y0: u32, clip_y1: u32) void {
         const x0: i64 = @intFromFloat(@round(q.x));
         const y0: i64 = @intFromFloat(@round(q.y));
         const w: i64 = @intFromFloat(@round(q.w));
         const h: i64 = @intFromFloat(@round(q.h));
         const tu0: i64 = @intFromFloat(q.u);
         const tv0: i64 = @intFromFloat(q.v);
+        const atlas: *const Atlas = if (q.kind == .colored) &fonts.color_atlas else &fonts.atlas;
+        // Texels per pixel: 1 normally; glyphs drawn scaled (zoom settling,
+        // double-width lines) are sampled nearest-neighbour.
+        const sx: f32 = if (w > 0) q.uw / @as(f32, @floatFromInt(w)) else 1;
+        const sy: f32 = if (h > 0) q.vh / @as(f32, @floatFromInt(h)) else 1;
+        const unscaled = sx == 1 and sy == 1;
         var dy: i64 = 0;
         while (dy < h) : (dy += 1) {
             const py = y0 + dy;
@@ -120,8 +127,8 @@ pub const SoftwareRenderer = struct {
                 switch (q.kind) {
                     .solid => self.pixels[idx] = 0xFF000000 | (q.rgb & 0xFFFFFF),
                     .mono, .colored => {
-                        const tx = tu0 + dx;
-                        const ty = tv0 + dy;
+                        const tx = if (unscaled) tu0 + dx else tu0 + @as(i64, @intFromFloat(@as(f32, @floatFromInt(dx)) * sx));
+                        const ty = if (unscaled) tv0 + dy else tv0 + @as(i64, @intFromFloat(@as(f32, @floatFromInt(dy)) * sy));
                         if (tx < 0 or ty < 0 or tx >= atlas.size or ty >= atlas.size) continue;
                         const t = atlas.texel(@intCast(tx), @intCast(ty));
                         if (t[3] == 0) continue;
@@ -130,7 +137,13 @@ pub const SoftwareRenderer = struct {
                             ((q.rgb >> 8) & 0xFF) * t[3] / 255,
                             (q.rgb & 0xFF) * t[3] / 255,
                             t[3],
-                        } else .{ t[0], t[1], t[2], t[3] };
+                        } else .{
+                            // Colour atlas holds straight alpha; never tinted.
+                            @as(u32, t[0]) * t[3] / 255,
+                            @as(u32, t[1]) * t[3] / 255,
+                            @as(u32, t[2]) * t[3] / 255,
+                            t[3],
+                        };
                         self.pixels[idx] = blendOver(self.pixels[idx], src);
                     },
                 }
@@ -151,7 +164,6 @@ fn blendOver(dst: u32, src: [4]u32) u32 {
     return 0xFF000000 | (rr << 16) | (gg << 8) | bb;
 }
 
-const Fonts = @import("../font/fonts.zig").Fonts;
 const Cell = @import("../terminal/terminal.zig").Cell;
 
 test "software renderer allocates framebuffer" {
@@ -175,7 +187,7 @@ test "software renderer draws glyph pixels in the fg colour over bg" {
     try fr.build(&f, &cells, 1, 2, 0, 0, .{ .cursor_visible = false });
     var r = try SoftwareRenderer.init(std.testing.allocator, 2, 1, .{ .w = 8, .h = 16 });
     defer r.deinit();
-    r.render(&fr, &f.atlas);
+    r.render(&fr, &f);
     try std.testing.expectEqual(@as(u32, 0xFF00FF00), r.pixels[8 * 16 / 2 * 0 + 3]);
     try std.testing.expectEqual(@as(u32, 0xFF0000FF), r.pixels[5 * 16 + 12]);
 }
@@ -195,22 +207,22 @@ test "software damage render matches a full render" {
     var b = try SoftwareRenderer.init(std.testing.allocator, 4, 3, .{ .w = 8, .h = 16 });
     defer b.deinit();
     try fr.build(&f, &cells, 3, 4, 0, 0, .{});
-    a.renderDamage(&fr, &f.atlas);
+    a.renderDamage(&fr, &f);
     // Change one cell and move the cursor: only rows 0 and 1 are redrawn.
     cells[5].char = 'Z';
     cells[5].bg_color = 0x00FF00;
     try fr.build(&f, &cells, 3, 4, 1, 2, .{});
     try std.testing.expect(!fr.full_damage);
     try std.testing.expectEqual(@as(usize, 2), fr.rows_rebuilt);
-    a.renderDamage(&fr, &f.atlas);
+    a.renderDamage(&fr, &f);
     try std.testing.expectEqual(@as(u32, 0), a.damage_y[0]);
     try std.testing.expectEqual(@as(u32, 32), a.damage_y[1]);
-    b.render(&fr, &f.atlas);
+    b.render(&fr, &f);
     try std.testing.expectEqualSlices(u32, b.pixels, a.pixels);
     // Nothing changed: nothing drawn.
     try fr.build(&f, &cells, 3, 4, 1, 2, .{});
     try std.testing.expect(!fr.changed);
-    a.renderDamage(&fr, &f.atlas);
+    a.renderDamage(&fr, &f);
     try std.testing.expectEqual(@as(u32, 0), a.damage_y[1]);
 }
 

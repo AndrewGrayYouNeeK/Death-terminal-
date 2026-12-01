@@ -19,14 +19,17 @@ pub const Instance = extern struct {
     uv_size: [2]u16,
     /// sRGB 0xAABBGGRR (R8G8B8A8_UNORM in memory); linearised in the shader.
     color: u32,
-    /// 0 solid, 1 mono glyph (coverage in alpha), 2 colour glyph.
+    /// 0 solid, 1 mono glyph (text atlas coverage, tinted with `color`),
+    /// 2 colour glyph (colour atlas, drawn as-is: never tinted).
     kind: u32,
 };
 
 /// Push constants shared by every instance of a draw.
 pub const PushConstants = extern struct {
     inv_viewport: [2]f32,
+    /// 1 / side of the text (coverage) atlas and of the colour atlas.
     inv_atlas: [2]f32,
+    inv_color: [2]f32,
     srgb: u32,
 };
 
@@ -87,10 +90,13 @@ pub fn packQuads(out: []Instance, quads: []const frame_mod.Quad) u32 {
     return @intCast(n);
 }
 
-pub fn pushConstants(fb_w: u32, fb_h: u32, atlas_size: u32, srgb_target: bool) PushConstants {
+pub fn pushConstants(fb_w: u32, fb_h: u32, atlas_size: u32, color_size: u32, srgb_target: bool) PushConstants {
+    const ia = 1.0 / @as(f32, @floatFromInt(@max(atlas_size, 1)));
+    const ic = 1.0 / @as(f32, @floatFromInt(@max(color_size, 1)));
     return .{
         .inv_viewport = .{ 1.0 / @as(f32, @floatFromInt(@max(fb_w, 1))), 1.0 / @as(f32, @floatFromInt(@max(fb_h, 1))) },
-        .inv_atlas = .{ 1.0 / @as(f32, @floatFromInt(@max(atlas_size, 1))), 1.0 / @as(f32, @floatFromInt(@max(atlas_size, 1))) },
+        .inv_atlas = .{ ia, ia },
+        .inv_color = .{ ic, ic },
         .srgb = @intFromBool(srgb_target),
     };
 }
@@ -149,7 +155,7 @@ pub const RangeSet = struct {
 test "Instance stride is 32 bytes" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(Instance));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Vertex));
-    try std.testing.expectEqual(@as(usize, 20), @sizeOf(PushConstants));
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(PushConstants));
 }
 
 test "packQuads keeps pixels and texels, packs colour as RGBA8" {
@@ -161,8 +167,9 @@ test "packQuads keeps pixels and texels, packs colour as RGBA8" {
     try std.testing.expectEqual(@as(u16, 64), out[0].uv_origin[1]);
     try std.testing.expectEqual(@as(u32, 1), out[0].kind);
     try std.testing.expectEqual(@as(u32, 0xFF0080FF), out[0].color);
-    const pc = pushConstants(16, 32, 128, true);
+    const pc = pushConstants(16, 32, 128, 64, true);
     try std.testing.expectEqual(@as(f32, 1.0 / 32.0), pc.inv_viewport[1]);
+    try std.testing.expectEqual(@as(f32, 1.0 / 64.0), pc.inv_color[0]);
 }
 
 test "sRGB targets get linear clear colours" {
