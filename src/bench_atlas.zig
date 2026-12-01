@@ -87,6 +87,11 @@ fn churn(alloc: std.mem.Allocator, out: anytype) !void {
     var sum_up: usize = 0;
     var resets: usize = 0;
     var epoch = epochOf(&f);
+    // Frames that grew the atlas image (one-off full re-upload) are
+    // reported apart from the steady state.
+    var growths: usize = 0;
+    var steady_worst: u64 = 0;
+    var steady_max_up: usize = 0;
     var timer = try Timer.start();
     for (0..frames) |i| {
         std.mem.copyForwards(Cell, grid[0 .. grid.len - cols], grid[cols..]);
@@ -100,18 +105,26 @@ fn churn(alloc: std.mem.Allocator, out: anytype) !void {
             last[c + 1].width = 0;
             cp = if (cp >= 0x9FA0) 0x4E00 else cp + 1;
         }
+        const size0 = f.atlas.size;
         timer.reset();
         try fr.build(&f, grid, rows, cols, 0, 0, view);
         const t = timer.read();
+        const grew = f.atlas.size != size0;
         times[i] = t;
         sum += t;
         worst = @max(worst, t);
         const up = uploadBytes(&f, &gen);
         max_up = @max(max_up, up);
         sum_up += up;
-        if (epochOf(&f) != epoch) {
+        const wiped = epochOf(&f) != epoch;
+        if (wiped) {
             resets += 1;
             epoch = epochOf(&f);
+        }
+        if (grew) growths += 1;
+        if (!grew and !wiped) {
+            steady_worst = @max(steady_worst, t);
+            steady_max_up = @max(steady_max_up, up);
         }
     }
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
@@ -119,6 +132,8 @@ fn churn(alloc: std.mem.Allocator, out: anytype) !void {
     try out.print("| frame build avg / p99 / worst | {d:.2} / {d:.2} / {d:.2} ms |\n", .{ ms(sum / frames), ms(times[frames * 99 / 100]), ms(worst) });
     try out.print("| atlas upload per frame avg / worst | {d:.1} / {d:.1} KiB |\n", .{ @as(f64, @floatFromInt(sum_up / frames)) / 1024, @as(f64, @floatFromInt(max_up)) / 1024 });
     try out.print("| full atlas wipes | {d} |\n", .{resets});
+    try out.print("| frames that grew the atlas image (one-off full upload) | {d} |\n", .{growths});
+    try out.print("| other frames: worst build / worst upload | {d:.2} ms / {d:.1} KiB |\n", .{ ms(steady_worst), @as(f64, @floatFromInt(steady_max_up)) / 1024 });
 }
 
 /// Ctrl+= pressed 8 times quickly, then Ctrl+- 8 times.

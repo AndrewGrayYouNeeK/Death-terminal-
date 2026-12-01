@@ -143,6 +143,8 @@ pub const Fonts = struct {
         }
         self.computeMetrics();
         self.raster_metrics = self.metrics;
+        self.atlas.cell_h = self.raster_metrics.cell_h;
+        self.color_atlas.cell_h = self.raster_metrics.cell_h;
         return self;
     }
 
@@ -231,6 +233,8 @@ pub const Fonts = struct {
         self.color_atlas.orphanAll();
         self.raster_gen +%= 1;
         self.raster_metrics = self.metrics;
+        self.atlas.cell_h = self.raster_metrics.cell_h;
+        self.color_atlas.cell_h = self.raster_metrics.cell_h;
         self.glyph_scale = 1;
         self.zoom_pending = false;
     }
@@ -301,6 +305,8 @@ pub const Fonts = struct {
         // metricsAt() predicted these; keep the grid stable regardless.
         self.metrics = want;
         self.raster_metrics = want;
+        self.atlas.cell_h = self.raster_metrics.cell_h;
+        self.color_atlas.cell_h = self.raster_metrics.cell_h;
         return true;
     }
 

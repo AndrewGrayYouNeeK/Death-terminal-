@@ -60,6 +60,9 @@ pub const Stats = struct {
 pub const Atlas = struct {
     allocator: std.mem.Allocator,
     format: Format,
+    /// Text glyphs between half and a full cell high share one bucket (see
+    /// `classOf`); set from the cell height by `Fonts`. 0 = off.
+    cell_h: u32 = 0,
     /// Bytes per pixel (1 or 4).
     bpp: u32,
     size: u32,
@@ -104,6 +107,18 @@ pub const Atlas = struct {
         self.* = undefined;
     }
 
+    /// Bucket for a padded height. Most text glyphs (CJK, letters with
+    /// ascenders) are a little shorter than the cell; one class for all of
+    /// them keeps a full atlas from splitting into many small buckets that
+    /// cannot borrow from each other while the screen pins every shelf.
+    pub fn classOf(self: *const Atlas, ph: u32) u32 {
+        if (self.cell_h > 0) {
+            const full = bucket(self.cell_h + padding);
+            if (ph <= full and ph * 2 > full) return full;
+        }
+        return bucket(ph);
+    }
+
     /// Height bucket for a padded height: 4 px steps up to 64, 16 px above.
     pub fn bucket(ph: u32) u32 {
         if (ph <= 64) return @max(4, (ph + 3) / 4 * 4);
@@ -132,8 +147,26 @@ pub const Atlas = struct {
 
     // ------------------------------------------------------------ LRU list
 
-    fn listOf(self: *Atlas, cls: u32) *List {
-        const gop = self.lists.getOrPut(self.allocator, cls) catch unreachable; // ensured by alloc
+    /// Slot widths are rounded up to 4 px so glyphs of nearly the same
+    /// width share slots.
+    pub fn wclass(pw: u32) u32 {
+        return (pw + 3) / 4 * 4;
+    }
+
+    /// Free slots are listed per (height bucket, width class): the head of
+    /// a list is always wide enough, so a lookup never walks past slots
+    /// that are too narrow.
+    fn listKey(cls: u32, w: u32) u32 {
+        return (cls << 16) | w;
+    }
+
+    fn keyOf(self: *const Atlas, i: u32) u32 {
+        const s = self.slots.items[i];
+        return listKey(s.cls, s.w);
+    }
+
+    fn listOf(self: *Atlas, k: u32) *List {
+        const gop = self.lists.getOrPut(self.allocator, k) catch unreachable; // ensured by alloc
         if (!gop.found_existing) gop.value_ptr.* = .{};
         return gop.value_ptr;
     }
@@ -141,7 +174,7 @@ pub const Atlas = struct {
     fn unlink(self: *Atlas, i: u32) void {
         const s = &self.slots.items[i];
         if (!s.listed) return;
-        const l = self.lists.getPtr(s.cls).?;
+        const l = self.lists.getPtr(listKey(s.cls, s.w)).?;
         if (s.prev != none) self.slots.items[s.prev].next = s.next else l.head = s.next;
         if (s.next != none) self.slots.items[s.next].prev = s.prev else l.tail = s.prev;
         s.prev = none;
@@ -152,7 +185,7 @@ pub const Atlas = struct {
 
     /// Append at the most-recently-used end.
     fn pushTail(self: *Atlas, i: u32) void {
-        const l = self.listOf(self.slots.items[i].cls);
+        const l = self.listOf(self.keyOf(i));
         const s = &self.slots.items[i];
         s.prev = l.tail;
         s.next = none;
@@ -164,7 +197,7 @@ pub const Atlas = struct {
 
     /// Insert at the least-recently-used end (first to be reused).
     fn pushHead(self: *Atlas, i: u32) void {
-        const l = self.listOf(self.slots.items[i].cls);
+        const l = self.listOf(self.keyOf(i));
         const s = &self.slots.items[i];
         s.next = l.head;
         s.prev = none;
@@ -182,7 +215,7 @@ pub const Atlas = struct {
         const s = &self.slots.items[slot];
         s.stamp = self.frame;
         // Unpinned glyphs move to the most-recently-used end.
-        if (s.listed and self.lists.getPtr(s.cls).?.tail != slot) {
+        if (s.listed and self.lists.getPtr(listKey(s.cls, s.w)).?.tail != slot) {
             self.unlink(slot);
             self.pushTail(slot);
         }
@@ -235,10 +268,10 @@ pub const Atlas = struct {
     /// null when every candidate is in use by the current or a cached frame.
     pub fn alloc(self: *Atlas, w: u32, h: u32, key: u64) !?Alloc {
         if (w == 0 or h == 0) return Alloc{ .slot = none, .rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 } };
-        const pw = w + padding;
+        const pw = wclass(w + padding);
         const ph = h + padding;
         if (ph > self.max_size or pw > self.max_size) return null;
-        const cls = bucket(ph);
+        const cls = self.classOf(ph);
         try self.lists.ensureUnusedCapacity(self.allocator, 2);
         try self.slots.ensureUnusedCapacity(self.allocator, 1);
         try self.shelves.ensureUnusedCapacity(self.allocator, 1);
@@ -249,8 +282,19 @@ pub const Atlas = struct {
             try self.grow();
         }
         if (self.reuse(pw, cls)) |i| return self.claim(i, w, h, key);
-        if (try self.reclaimShelf(cls)) {
-            if (self.bump(pw, cls)) |i| return self.claim(i, w, h, key);
+        // A rare height (a flat stroke, a tall symbol) may have no free slot
+        // of its own: borrow one from a taller bucket (up to 4x) before
+        // rearranging shelves. The slot stays in its own bucket afterwards.
+        var up = cls;
+        while (true) {
+            up = bucket(up + 1);
+            if (up > cls * 4 or up > self.size) break;
+            if (self.reuse(pw, up)) |i| return self.claim(i, w, h, key);
+        }
+        for ([_]u32{ cls * 2, std.math.maxInt(u32) }) |max_h| {
+            if (try self.reclaimShelf(cls, max_h)) {
+                if (self.bump(pw, cls)) |i| return self.claim(i, w, h, key);
+            }
         }
         return null;
     }
@@ -282,7 +326,16 @@ pub const Atlas = struct {
     /// LRU slot of the bucket that is free (not pinned, not used by the
     /// frame being built) and wide enough.
     fn reuse(self: *Atlas, pw: u32, cls: u32) ?u32 {
-        const l = self.lists.getPtr(cls) orelse return null;
+        // Exact width class first, then wider ones (up to 2x).
+        var wc = pw;
+        while (wc <= pw * 2 and wc <= self.size) : (wc += 4) {
+            if (self.reuseFrom(listKey(cls, wc), pw)) |i| return i;
+        }
+        return null;
+    }
+
+    fn reuseFrom(self: *Atlas, k: u32, pw: u32) ?u32 {
+        const l = self.lists.getPtr(k) orelse return null;
         var i = l.head;
         var walked: usize = 0;
         while (i != none and walked < max_walk) : (walked += 1) {
@@ -305,9 +358,9 @@ pub const Atlas = struct {
     /// Last resort before a full reset: hand a whole shelf of another
     /// bucket (tall enough, not too wasteful) whose glyphs are all free to
     /// `cls`. Evicted keys go to `evicted`.
-    fn reclaimShelf(self: *Atlas, cls: u32) !bool {
+    fn reclaimShelf(self: *Atlas, cls: u32, max_h: u32) !bool {
         shelves: for (self.shelves.items) |*sh| {
-            if (sh.cls == cls or sh.h < cls or sh.h > cls * 2) continue;
+            if (sh.cls == cls or sh.h < cls or sh.h > max_h) continue;
             for (self.slots.items) |s| {
                 if (s.y != sh.y) continue;
                 if (s.refs > 0 or s.stamp == self.frame) continue :shelves;
@@ -586,12 +639,12 @@ test "reclaiming a shelf moves it to another bucket" {
     // Fill both 16 px shelves with 15x15 glyphs.
     for (0..4) |k| _ = (try a.alloc(15, 15, k)).?;
     a.beginFrame();
-    // A 12 px bucket glyph: no shelf of its own, no room, so a free 16 px
-    // shelf is handed over.
-    const g = (try a.alloc(10, 11, 100)).?;
+    // A 12 px bucket glyph wider than any free slot: no shelf of its own,
+    // no room, nothing to borrow, so a free 16 px shelf is handed over.
+    const g = (try a.alloc(20, 11, 100)).?;
     try testing.expectEqual(@as(u64, 1), a.stats.shelf_reclaims);
     try testing.expectEqual(@as(usize, 2), a.evicted.items.len);
-    try testing.expect(g.rect.w == 10);
+    try testing.expect(g.rect.w == 20);
 }
 
 test "orphaned slots are reused first" {
@@ -629,4 +682,43 @@ test "rgba atlas stores four bytes per texel" {
     const g = (try a.alloc(1, 1, 1)).?;
     a.write(g.rect, &.{ 10, 20, 30, 40 });
     try testing.expectEqual([4]u8{ 10, 20, 30, 40 }, a.texel(g.rect.x, g.rect.y));
+}
+
+test "a bucket with no free slot borrows one from a taller bucket" {
+    var a = try Atlas.init(std.testing.allocator, .gray, 64, 64);
+    defer a.deinit();
+    // Fill the whole atlas with 15-px glyphs (bucket 16).
+    var key: u64 = 1;
+    while (try a.alloc(15, 15, key)) |_| key += 1;
+    a.beginFrame();
+    // A 3-px glyph has no shelf of its own and no room for one.
+    const got = (try a.alloc(15, 3, 9999)).?;
+    try std.testing.expectEqual(@as(u32, 3), got.rect.h);
+    try std.testing.expectEqual(@as(usize, 1), a.evicted.items.len);
+    try std.testing.expectEqual(@as(u64, 0), a.stats.resets);
+}
+
+test "glyphs between half and a full cell share the cell bucket" {
+    var a = try Atlas.init(std.testing.allocator, .gray, 64, 64);
+    defer a.deinit();
+    a.cell_h = 19; // bucket 20
+    try std.testing.expectEqual(@as(u32, 20), a.classOf(16));
+    try std.testing.expectEqual(@as(u32, 20), a.classOf(11));
+    try std.testing.expectEqual(@as(u32, 8), a.classOf(6));
+    try std.testing.expectEqual(@as(u32, 24), a.classOf(21));
+}
+
+test "many narrow free slots do not hide a wide one" {
+    var a = try Atlas.init(std.testing.allocator, .gray, 512, 512);
+    defer a.deinit();
+    var key: u64 = 1;
+    // 600 narrow glyphs first (least recently used), then wide ones until full.
+    while (key <= 600) : (key += 1) _ = (try a.alloc(6, 15, key)).?;
+    while (try a.alloc(15, 15, key)) |_| key += 1;
+    a.beginFrame();
+    const got = (try a.alloc(15, 15, key)).?;
+    try std.testing.expect(a.slots.items[got.slot].w >= 16);
+    try std.testing.expectEqual(@as(usize, 1), a.evicted.items.len);
+    // The evicted glyph was a wide one: the oldest narrow glyph is still there.
+    try std.testing.expect(a.evicted.items[0] > 600);
 }
