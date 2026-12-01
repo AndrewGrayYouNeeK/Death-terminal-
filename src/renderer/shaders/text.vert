@@ -12,7 +12,8 @@ layout(location = 6) in uint inKind;
 
 layout(push_constant) uniform Push {
     vec2 invViewport;
-    vec2 invAtlas;
+    vec2 invAtlas;   // text coverage atlas
+    vec2 invColor;   // colour (emoji) atlas
     uint srgb;
 } pc;
 
@@ -29,7 +30,8 @@ vec3 toLinear(vec3 c) {
 void main() {
     vec2 px = inOrigin + inCorner * inSize;
     gl_Position = vec4(px * pc.invViewport * 2.0 - 1.0, 0.0, 1.0);
-    vUv = (vec2(inUvOrigin) + inCorner * vec2(inUvSize)) * pc.invAtlas;
+    vec2 inv = inKind == 2u ? pc.invColor : pc.invAtlas;
+    vUv = (vec2(inUvOrigin) + inCorner * vec2(inUvSize)) * inv;
     vColor = vec4(pc.srgb != 0u ? toLinear(inColor.rgb) : inColor.rgb, 1.0);
     vKind = inKind;
 }

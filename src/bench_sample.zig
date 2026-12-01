@@ -63,12 +63,12 @@ test "bench: frame time, pty-sized reads, atlas growth" {
         }
     }
 
-    var atlas = try atlas_mod.Atlas.init(a, 32, 256);
+    var atlas = try atlas_mod.Atlas.init(a, .gray, 32, 256);
     defer atlas.deinit();
     const before = atlas.size;
     var placed: usize = 0;
     while (placed < 40) : (placed += 1) {
-        const rect = try atlas.reserve(20, 24);
+        const rect = try atlas.alloc(20, 24, placed);
         if (rect == null) break;
     }
     std.debug.print(

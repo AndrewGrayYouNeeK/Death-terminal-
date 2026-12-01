@@ -29,9 +29,13 @@ Run `zig build bench` (always ReleaseFast) to reproduce the micro-benchmarks;
    the viewport and atlas scales are push constants. A CPU mirror is updated
    only in the damaged ranges, and each frame-in-flight slot's persistently
    mapped instance buffer receives only the ranges it hasn't seen yet. Glyph
-   atlas changes (dirty rectangle, or everything after a reset) are copied
-   through a per-slot staging buffer, recorded in the frame's own command
-   buffer. Everything is drawn with one instanced `vkCmdDrawIndexed`.
+   atlas changes (up to 32 dirty rectangles per atlas, or the whole image
+   after it grows) are packed into one per-slot staging buffer and copied
+   with one `vkCmdCopyBufferToImage` per atlas, recorded in the frame's own
+   command buffer. Everything is drawn with one instanced `vkCmdDrawIndexed`.
+   There are two atlases: a single-channel (R8) coverage atlas for text and
+   an RGBA atlas for colour glyphs (emoji); see
+   [Glyph atlas](#glyph-atlas-zoom-and-font-fallback).
 6. **Frames in flight.** Two frames can be queued. Each slot has its own
    command buffer, an image-available semaphore and an in-flight fence; each
    swapchain image has a render-finished semaphore. The CPU waits only when
@@ -162,6 +166,86 @@ a drag is one resize per column:
 | After the drag 120 → 80: rest of history, once | — | 20 ms |
 | After the drag 80 → 120: rest of history, once | — | 5.5 ms |
 
+### Glyph atlas, zoom and font fallback
+
+**Atlases.** Text glyphs live in a single-channel (R8) coverage atlas;
+colour glyphs (emoji) in a separate RGBA atlas that stores straight alpha
+(sRGB-decoded by the sampler on sRGB swapchains, premultiplied in the
+shader). Emoji are never tinted by the cell colour, and their edges are not
+darkened by decoding premultiplied values. The text atlas is a quarter of the
+old RGBA atlas's size for the same glyphs. Both grow 256/512 → 2048 px.
+
+**Eviction instead of wiping.** Glyphs are packed on shelves grouped by
+height bucket (glyphs between half and a full cell high share the cell
+bucket). When an atlas can't grow any further, the least recently used glyph
+is reused. The LRU lists are kept per (height bucket, 2 px width class), so
+the head of a list always fits. Glyphs can't be evicted while they are:
+
+- used by the frame being built (each lookup stamps the slot), or
+- drawn by a row that `Frame` keeps cached (rows pin their glyphs and unpin
+  them when they are rebuilt).
+
+When a size has no free slot, a free slot of a taller bucket (up to 4×) is
+borrowed. After that, a shelf whose glyphs are all free is handed to the
+bucket. The whole atlas is only cleared if a single frame needs more glyphs
+than fit, and that frame is then rebuilt. Each frame still makes one batched
+upload: up to 32 dirty rects per atlas (when the list is full, the nearest
+pair merges) in one staging buffer.
+
+**Zoom.** Ctrl+= / Ctrl+- change the cell metrics at once (predicted from
+the face's scalable metrics), so the grid and layout follow every step. The
+cached glyphs are drawn scaled (nearest sampling) in the meantime: nothing is
+rasterized, wiped or uploaded. 120 ms after the last step
+(`Fonts.zoom_settle_ms`), the faces are re-sized in place with
+`FT_Set_Char_Size` at the fractional pixel size (the 26.6 form of
+`FT_Set_Pixel_Sizes`). Their `hb_font_t` objects are kept, and
+`hb_ft_font_changed` re-reads the size and calls `hb_font_set_scale`. The old glyphs are
+orphaned rather than wiped, and the next frame rasterizes only the visible
+glyphs. DPI changes re-size immediately.
+
+**Fallback fonts.** Fallback lookups are cached per Unicode block
+(128 code points). A block's first fallback face is tried first for its
+neighbours, so a CJK screen makes one system lookup instead of one per
+character.
+
+- **Linux:** fontconfig's `FcFontSort` result is cached per block (and per
+  colour/text).
+- **macOS and Windows:** there is no fontconfig. Font directories are indexed
+  once on a background thread, started at font init. The index stores each
+  face's charmap as code-point ranges. Lookups are in-memory binary
+  searches; the old path opened every font file on each miss. Until the
+  index is ready, a lookup returns "pending". The cell draws as a missing
+  box, and the GUI polls (≤ 50 ms) and redraws when the index lands. Font
+  files are never scanned on the main thread for a fallback.
+
+`zig build bench -- atlas` (120×50, JetBrains Mono 11 pt, ReleaseFast).
+"Before" is `main` at cd94084 with the same benchmark file:
+
+| Test | Before | After |
+|---|---:|---:|
+| Scrolling CJK, 1 200 frames × 60 new glyphs: full atlas wipes | 5 | **0** |
+| — atlas upload per frame, avg | 864 KiB | **27.5 KiB** |
+| — worst upload, frames that don't grow the atlas | 15 969 KiB | **45 KiB** |
+| — frames that grow the atlas image (one-off full upload) | 2 | 2 |
+| — frame build avg / p99 | 1.62 / 2.74 ms | 1.54 / 2.40 ms |
+| — worst frame (first CJK frame: loads the fallback face) | 44.5 ms | 27.7 ms |
+| Zoom: 16 rapid steps, zoom + next frame, avg / worst | 2.46 / 3.01 ms | **2.10 / 2.60 ms** |
+| — atlas upload per step | 1 024 KiB (wipe + re-upload) | **0** |
+| — settle after the burst (re-size + re-rasterize visible) | — | 2.40 ms, 15.6 KiB |
+| Fallback: 200 uncovered code points in one block, per lookup | 3.14 ms | **0.20 ms** |
+| Fallback: 960 code points across 15 script blocks, per lookup | 96 µs | **35 µs** |
+| Fallback: 2 000 CJK code points, block already resolved | 0.16 µs | 0.18 µs |
+| First CJK / Devanagari frame (loads the face) | 4.4 / 3.3 ms | 4.7 / 3.6 ms |
+
+Frame building is unchanged within noise in `zig build bench -- frames`
+(full rebuild 1.13 → 1.10 ms, 1 dirty row 0.064 → 0.076 ms; this VM
+varies ±15 %). The software rasteriser reads the 1-byte coverage atlas
+directly with per-quad clipping: a full raster went from 1.75 to 1.35 ms.
+
+The fallback numbers are from Linux (fontconfig). The macOS/Windows index
+is covered by a test that compares it against FreeType on a font directory.
+It has not been timed on those systems.
+
 ## Known limits
 
 - Short-line floods: each screen row tracks how far it has been written
@@ -183,3 +267,10 @@ a drag is one resize per column:
   it. Other reflowing terminals behave the same without shell integration.
 - Numbers come from llvmpipe; on a real GPU, the GPU side should be much
   cheaper.
+- During a zoom burst, glyphs are drawn scaled from the old size (slightly
+  blocky for up to 120 ms). The cell metrics in that window are predicted
+  from the face's scalable metrics; after the settle the grid keeps them.
+- Atlas slots are rounded to 2 px widths and grouped by height, so some
+  space is wasted next to short glyphs. Under extreme churn, a frame that
+  needs more distinct glyphs than a 2048² atlas holds still falls back to a
+  full clear.

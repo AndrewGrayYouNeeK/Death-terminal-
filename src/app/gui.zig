@@ -240,6 +240,9 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
         const now_ms = std.time.milliTimestamp();
         if (gui.reload_at) |t| timeout = el.minTimeout(timeout, t - now_ms);
         if (gui.reflow_at) |t| timeout = el.minTimeout(timeout, t - now_ms);
+        if (gui.zoom_at) |t| timeout = el.minTimeout(timeout, t - now_ms);
+        // Fallback fonts deferred while the font index loads (macOS/Windows).
+        if (gui.fonts.fallbackPending()) timeout = el.minTimeout(timeout, 50);
         if (chrome.toastTimeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
         if (plugins.timeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
         for (ws.panes.items) |p| {
@@ -294,6 +297,19 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
             try gui.handleEvent(ev);
             try gui.runEffects();
             try gui.pluginEffects();
+        }
+
+        // Zoom burst over: re-rasterize the visible glyphs at the new size.
+        if (gui.zoom_at) |t| if (std.time.milliTimestamp() >= t) {
+            gui.zoom_at = null;
+            if (gui.fonts.settleZoom() catch false) {
+                gui.touchAll();
+                gui.force_present = true;
+            }
+        };
+        if (gui.fonts.pollFallback()) {
+            gui.touchAll();
+            gui.force_present = true;
         }
 
         // Window resize burst over: re-wrap the rest of the scrollback.
@@ -420,6 +436,8 @@ const Gui = struct {
     reload_at: ?i64 = null,
     /// When to re-wrap the full scrollback after a window resize burst.
     reflow_at: ?i64 = null,
+    /// When to settle a zoom burst (`Fonts.settleZoom`).
+    zoom_at: ?i64 = null,
     /// The last pane closed (or the window close was confirmed).
     closing: bool = false,
     /// Skip writing layout.txt while a saved layout is being built.
@@ -554,7 +572,7 @@ const Gui = struct {
         if (comp.scrollbar) |sb| v.scrollbar = .{ .top = sb.top, .height = sb.height };
         try self.frame.build(self.fonts, self.ws.cells.items, comp.rows, comp.cols, comp.cursor_row, comp.cursor_col, v);
         if (!self.frame.changed and !force) return false;
-        switch (self.vk.presentFrame(self.frame, &self.fonts.atlas)) {
+        switch (self.vk.presentFrame(self.frame, self.fonts)) {
             .presented => {
                 self.soft.dirty = false;
                 return true;
@@ -562,7 +580,7 @@ const Gui = struct {
             .skipped => return false,
             .unavailable => {},
         }
-        self.soft.renderDamage(self.frame, &self.fonts.atlas);
+        self.soft.renderDamage(self.frame, self.fonts);
         if (!self.vk.presentPixels(self.soft.pixels, self.soft.width, self.soft.height)) {
             self.window.presentRgba(self.soft.pixels, self.soft.width, self.soft.height);
         }
@@ -1419,7 +1437,10 @@ const Gui = struct {
                     .zoom_out => -1,
                     else => 0,
                 };
-                if (try self.fonts.zoom(z)) {
+                const changed = try self.fonts.zoom(z);
+                // Glyphs are drawn scaled until the burst settles.
+                self.zoom_at = if (self.fonts.zoom_pending) std.time.milliTimestamp() + fonts_mod.zoom_settle_ms else null;
+                if (changed) {
                     self.fitWindow(self.window.width, self.window.height);
                     std.debug.print("  → zoom: {d:.1}pt, cell {d}x{d}, grid {d}x{d}\n", .{ self.fonts.size_pt, self.cellW(), self.cellH(), ws.cols, ws.rows });
                     self.savePrefs();
@@ -2008,7 +2029,9 @@ const Gui = struct {
             var f = f_new;
             // New atlas contents: make sure no cache or GPU copy matches.
             f.atlas.generation = self.fonts.atlas.generation +% 1;
-            f.atlas.epoch = self.fonts.atlas.epoch +% 1;
+            f.color_atlas.generation = self.fonts.color_atlas.generation +% 1;
+            // Pins held by the frame belong to the old fonts.
+            f.epoch = self.fonts.epoch +% 1;
             self.fonts.deinit();
             self.fonts.* = f;
             self.frame.invalidate();

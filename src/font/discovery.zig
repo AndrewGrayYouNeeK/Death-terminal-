@@ -1,6 +1,12 @@
 //! Font lookups: family + style → file, and codepoint → fallback file.
 //! fontconfig on Linux; on Windows and macOS the system font directories
-//! are scanned once (on first use) with FreeType.
+//! are scanned once with FreeType on a background thread (`prewarm`),
+//! recording each face's character coverage so later lookups never open
+//! font files.
+//!
+//! Fallback lookups are cached per Unicode block: on Linux the fontconfig
+//! sort for a block is computed once and later code points in that block
+//! are matched against the cached candidates' charsets in memory.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -80,28 +86,34 @@ fn familyMatches(got: []const u8, want: []const u8) bool {
     return std.ascii.eqlIgnoreCase(got, want);
 }
 
+/// Unicode block granularity of the fallback caches (128 code points).
+pub fn blockOf(cp: u21) u32 {
+    return @as(u32, cp) >> 7;
+}
+
+/// Start loading the font index in the background (macOS/Windows; no-op
+/// with fontconfig). Lookups made before it is ready return
+/// `error.Pending` instead of blocking.
+pub fn prewarm() void {
+    if (cmod.have_fontconfig or !cmod.available) return;
+    scan.startIndex();
+}
+
+/// The background font index finished (always true with fontconfig).
+pub fn indexReady() bool {
+    if (cmod.have_fontconfig or !cmod.available) return true;
+    return scan.ready.load(.acquire);
+}
+
 /// Best installed font that covers `cp`. `want_color` prefers colour
-/// (emoji) fonts and only returns one when it covers `cp`.
+/// (emoji) fonts and only returns one when it covers `cp`. Returns
+/// `error.Pending` while the macOS/Windows font index is still loading.
 pub fn findForCodepoint(allocator: std.mem.Allocator, cp: u21, want_color: bool) !?Match {
     if (!cmod.have_fontconfig) return scan.findForCodepoint(allocator, cp, want_color);
     if (!ensureInit()) return null;
-    const pat = c.FcPatternCreate() orelse return null;
-    defer c.FcPatternDestroy(pat);
-    const cs = c.FcCharSetCreate() orelse return null;
-    defer c.FcCharSetDestroy(cs);
-    _ = c.FcCharSetAddChar(cs, cp);
-    _ = c.FcPatternAddCharSet(pat, c.FC_CHARSET, cs);
-    if (want_color) {
-        _ = c.FcPatternAddBool(pat, c.FC_COLOR, c.FcTrue);
-        _ = c.FcPatternAddString(pat, c.FC_FAMILY, "emoji");
-    } else {
-        _ = c.FcPatternAddString(pat, c.FC_FAMILY, "monospace");
-    }
-    _ = c.FcConfigSubstitute(null, pat, c.FcMatchPattern);
-    c.FcDefaultSubstitute(pat);
-    var result: c.FcResult = undefined;
-    const set = c.FcFontSort(null, pat, c.FcFalse, null, &result) orelse return null;
-    defer c.FcFontSetDestroy(set);
+    fc_cache.lock.lock();
+    defer fc_cache.lock.unlock();
+    const set = (try fc_cache.sortedFor(cp, want_color)) orelse return null;
     var i: usize = 0;
     while (i < @as(usize, @intCast(set.*.nfont))) : (i += 1) {
         const font = set.*.fonts[i];
@@ -120,6 +132,51 @@ pub fn findForCodepoint(allocator: std.mem.Allocator, cp: u21, want_color: bool)
     return null;
 }
 
+/// fontconfig candidates sorted once per (block, colour) and kept: the
+/// sort is the expensive part of a fallback lookup (several ms), checking
+/// a cached candidate's charset is not.
+const fc_cache = struct {
+    var lock: std.Thread.Mutex = .{};
+    var sets: std.AutoHashMapUnmanaged(u32, *c.FcFontSet) = .{};
+    var sorts: u64 = 0;
+    const pa = std.heap.page_allocator;
+
+    fn sortedFor(cp: u21, want_color: bool) !?*c.FcFontSet {
+        const key = blockOf(cp) | (@as(u32, @intFromBool(want_color)) << 31);
+        if (sets.get(key)) |set| return set;
+        const pat = c.FcPatternCreate() orelse return null;
+        defer c.FcPatternDestroy(pat);
+        const cs = c.FcCharSetCreate() orelse return null;
+        defer c.FcCharSetDestroy(cs);
+        _ = c.FcCharSetAddChar(cs, cp);
+        _ = c.FcPatternAddCharSet(pat, c.FC_CHARSET, cs);
+        if (want_color) {
+            _ = c.FcPatternAddBool(pat, c.FC_COLOR, c.FcTrue);
+            _ = c.FcPatternAddString(pat, c.FC_FAMILY, "emoji");
+        } else {
+            _ = c.FcPatternAddString(pat, c.FC_FAMILY, "monospace");
+        }
+        _ = c.FcConfigSubstitute(null, pat, c.FcMatchPattern);
+        c.FcDefaultSubstitute(pat);
+        var result: c.FcResult = undefined;
+        // Untrimmed: every installed font, so a code point no candidate
+        // covers is covered by nothing.
+        const set = c.FcFontSort(null, pat, c.FcFalse, null, &result) orelse return null;
+        sorts += 1;
+        sets.put(pa, key, set) catch {
+            c.FcFontSetDestroy(set);
+            return null;
+        };
+        return set;
+    }
+};
+
+/// fontconfig sorts run so far (tests).
+pub fn fontconfigSorts() u64 {
+    if (!cmod.have_fontconfig) return 0;
+    return fc_cache.sorts;
+}
+
 /// Directory scan for platforms without fontconfig.
 const scan = struct {
     const Entry = struct {
@@ -129,12 +186,50 @@ const scan = struct {
         bold: bool,
         italic: bool,
         color: bool,
+        /// Sorted, merged [first, last] code point ranges the face maps.
+        ranges: []const [2]u21,
+
+        fn covers(e: Entry, cp: u21) bool {
+            var lo: usize = 0;
+            var hi: usize = e.ranges.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                const r = e.ranges[mid];
+                if (cp < r[0]) {
+                    hi = mid;
+                } else if (cp > r[1]) {
+                    lo = mid + 1;
+                } else return true;
+            }
+            return false;
+        }
     };
 
     var entries: std.ArrayListUnmanaged(Entry) = .{};
     var scanned = false;
     var lock: std.Thread.Mutex = .{};
+    /// Set (release) once `entries` is complete.
+    var ready = std.atomic.Value(bool).init(false);
+    var started = std.atomic.Value(bool).init(false);
+    /// Tests point the scan at other directories.
+    var dirs_override: ?[]const []const u8 = null;
     const pa = std.heap.page_allocator;
+
+    fn startIndex() void {
+        if (started.swap(true, .acq_rel)) return;
+        const t = std.Thread.spawn(.{}, indexThread, .{}) catch {
+            // No thread: build it here (blocking, but only once).
+            indexThread();
+            return;
+        };
+        t.detach();
+    }
+
+    fn indexThread() void {
+        lock.lock();
+        defer lock.unlock();
+        ensureScanned();
+    }
 
     /// Generic names → families tried in order.
     const monospace = switch (builtin.os.tag) {
@@ -182,14 +277,17 @@ const scan = struct {
         return false;
     }
 
+    /// Caller holds `lock`.
     fn ensureScanned() void {
         if (scanned) return;
         scanned = true;
+        defer ready.store(true, .release);
         var lib: c.FT_Library = null;
         if (c.FT_Init_FreeType(&lib) != 0) return;
         defer _ = c.FT_Done_FreeType(lib);
         var bufs: [6][std.fs.max_path_bytes]u8 = undefined;
-        for (dirs(&bufs)) |dir_path| {
+        const list = dirs_override orelse dirs(&bufs);
+        for (list) |dir_path| {
             var dir = std.fs.openDirAbsolute(dir_path, .{ .iterate = true }) catch continue;
             defer dir.close();
             var it = dir.iterate();
@@ -213,6 +311,7 @@ const scan = struct {
             if (face.*.family_name == null) continue;
             const fam = pa.dupe(u8, std.mem.span(face.*.family_name)) catch return;
             const p = pa.dupeZ(u8, path) catch return;
+            _ = c.FT_Select_Charmap(face, c.FT_ENCODING_UNICODE);
             entries.append(pa, .{
                 .path = p,
                 .index = @intCast(i),
@@ -220,8 +319,29 @@ const scan = struct {
                 .bold = face.*.style_flags & c.FT_STYLE_FLAG_BOLD != 0,
                 .italic = face.*.style_flags & c.FT_STYLE_FLAG_ITALIC != 0,
                 .color = face.*.face_flags & c.FT_FACE_FLAG_COLOR != 0,
+                .ranges = coverage(face) catch &.{},
             }) catch return;
         }
+    }
+
+    /// Code point ranges of the face's Unicode charmap.
+    fn coverage(face: c.FT_Face) ![]const [2]u21 {
+        var out: std.ArrayListUnmanaged([2]u21) = .{};
+        errdefer out.deinit(pa);
+        var gid: c.FT_UInt = 0;
+        var code = c.FT_Get_First_Char(face, &gid);
+        while (gid != 0) {
+            if (code <= 0x10FFFF) {
+                const cp: u21 = @intCast(code);
+                if (out.items.len > 0 and out.items[out.items.len - 1][1] + 1 == cp) {
+                    out.items[out.items.len - 1][1] = cp;
+                } else {
+                    try out.append(pa, .{ cp, cp });
+                }
+            }
+            code = c.FT_Get_Next_Char(face, code, &gid);
+        }
+        return out.toOwnedSlice(pa);
     }
 
     fn toMatch(allocator: std.mem.Allocator, e: Entry) !Match {
@@ -245,6 +365,8 @@ const scan = struct {
 
     fn findFamily(allocator: std.mem.Allocator, family: []const u8, style: Style) !?Match {
         if (!cmod.available) return null;
+        // Startup only (configured family): waits for the index.
+        started.store(true, .release);
         lock.lock();
         defer lock.unlock();
         ensureScanned();
@@ -257,33 +379,26 @@ const scan = struct {
         return try toMatch(allocator, e);
     }
 
-    fn covers(lib: c.FT_Library, e: Entry, cp: u21) bool {
-        var face: c.FT_Face = null;
-        if (c.FT_New_Face(lib, e.path.ptr, @intCast(e.index), &face) != 0) return false;
-        defer _ = c.FT_Done_Face(face);
-        return c.FT_Get_Char_Index(face, cp) != 0;
-    }
-
+    /// In-memory lookup against the coverage index. Never opens a font
+    /// file and never waits: `error.Pending` until the index is built.
     fn findForCodepoint(allocator: std.mem.Allocator, cp: u21, want_color: bool) !?Match {
         if (!cmod.available) return null;
-        lock.lock();
-        defer lock.unlock();
-        ensureScanned();
-        var lib: c.FT_Library = null;
-        if (c.FT_Init_FreeType(&lib) != 0) return null;
-        defer _ = c.FT_Done_FreeType(lib);
+        if (!ready.load(.acquire)) {
+            startIndex();
+            if (!ready.load(.acquire)) return error.Pending;
+        }
         const first: []const []const u8 = if (want_color) &emoji else &preferred;
         for (first) |fam| {
             for (entries.items) |e| {
                 if (!std.ascii.eqlIgnoreCase(e.family, fam) or e.bold or e.italic) continue;
                 if (want_color and !e.color) continue;
-                if (covers(lib, e, cp)) return try toMatch(allocator, e);
+                if (e.covers(cp)) return try toMatch(allocator, e);
             }
         }
         for (entries.items) |e| {
             if (e.bold or e.italic) continue;
             if (want_color != e.color) continue;
-            if (covers(lib, e, cp)) return try toMatch(allocator, e);
+            if (e.covers(cp)) return try toMatch(allocator, e);
         }
         return null;
     }
@@ -293,4 +408,48 @@ test "family aliases match anything" {
     try std.testing.expect(familyMatches("DejaVu Sans Mono", "monospace"));
     try std.testing.expect(familyMatches("JetBrains Mono", "jetbrains mono"));
     try std.testing.expect(!familyMatches("DejaVu Sans", "Fira Code"));
+}
+
+test "scan index: coverage ranges answer lookups without opening files" {
+    if (!cmod.available) return error.SkipZigTest;
+    const dir = "/usr/share/fonts/truetype/dejavu";
+    std.fs.accessAbsolute(dir, .{}) catch return error.SkipZigTest;
+    if (scan.started.load(.acquire)) return error.SkipZigTest;
+    scan.dirs_override = &.{dir};
+    scan.startIndex();
+    // The lookup never blocks: Pending until the thread is done.
+    var waited: usize = 0;
+    while (!scan.ready.load(.acquire) and waited < 4000) : (waited += 1) std.time.sleep(5 * std.time.ns_per_ms);
+    try std.testing.expect(scan.ready.load(.acquire));
+    try std.testing.expect(scan.entries.items.len > 0);
+    var m = (try scan.findForCodepoint(std.testing.allocator, 0x2500, false)) orelse return error.TestUnexpectedResult;
+    defer m.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, m.family, "DejaVu") != null);
+    // The index agrees with FreeType for every entry on a sample.
+    var lib: c.FT_Library = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.FT_Init_FreeType(&lib));
+    defer _ = c.FT_Done_FreeType(lib);
+    for (scan.entries.items) |e| {
+        var face: c.FT_Face = null;
+        if (c.FT_New_Face(lib, e.path.ptr, @intCast(e.index), &face) != 0) continue;
+        defer _ = c.FT_Done_Face(face);
+        _ = c.FT_Select_Charmap(face, c.FT_ENCODING_UNICODE);
+        var cp: u21 = 0;
+        while (cp < 0x3000) : (cp += 7) try std.testing.expectEqual(c.FT_Get_Char_Index(face, cp) != 0, e.covers(cp));
+    }
+    // Nobody covers plane-16 private use.
+    try std.testing.expect((try scan.findForCodepoint(std.testing.allocator, 0x10FFF0, false)) == null);
+}
+
+test "fontconfig sorts once per block" {
+    if (!cmod.have_fontconfig) return error.SkipZigTest;
+    const before = fontconfigSorts();
+    var cp: u21 = 0x10FE80;
+    while (cp < 0x10FE80 + 64) : (cp += 1) {
+        if (try findForCodepoint(std.testing.allocator, cp, false)) |found| {
+            var m = found;
+            m.deinit(std.testing.allocator);
+        }
+    }
+    try std.testing.expect(fontconfigSorts() - before <= 1);
 }

@@ -92,11 +92,14 @@ pub fn main() !void {
 
     // `zig build bench -- frames` skips the (slow) parser section.
     var frames_only = false;
+    var atlas_only = false;
     var args = try std.process.argsWithAllocator(alloc);
     defer args.deinit();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "frames")) frames_only = true;
+        if (std.mem.eql(u8, arg, "atlas")) atlas_only = true;
     }
+    if (atlas_only) return @import("bench_atlas.zig").run(alloc, out);
     const size: usize = if (frames_only) 0 else 32 * 1024 * 1024;
     try out.print("Cell = {d} bytes\n\n", .{@sizeOf(terminal.Cell)});
     try out.print("## Parser / emulator throughput (120x50, 10k scrollback, 64 KiB chunks)\n\n| workload | MiB | seconds | MiB/s |\n|---|---:|---:|---:|\n", .{});
@@ -182,13 +185,13 @@ pub fn main() !void {
         var soft = try software.SoftwareRenderer.init(alloc, term.cols, term.rows, .{ .w = cell.w, .h = cell.h });
         defer soft.deinit();
         var timer = try Timer.start();
-        for (0..iters / 4) |_| soft.render(&fr, &fonts.atlas);
+        for (0..iters / 4) |_| soft.render(&fr, &fonts);
         try report(out, "software raster, full", timer.read(), iters / 4);
         timer.reset();
         for (0..iters) |i| {
             grid[(i % term.rows) * term.cols].char = @intCast('a' + i % 26);
             try fr.build(&fonts, grid, term.rows, term.cols, term.cursor_row, term.cursor_col, view);
-            soft.renderDamage(&fr, &fonts.atlas);
+            soft.renderDamage(&fr, &fonts);
         }
         try report(out, "software raster, 1 dirty row (incl. build)", timer.read(), iters);
     }
