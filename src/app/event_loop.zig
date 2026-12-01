@@ -634,13 +634,18 @@ pub fn nowNs() u64 {
 pub const Pacer = struct {
     /// Minimum time between presents (0 = uncapped).
     frame_ns: u64,
-    read_budget: usize,
     last_present: u64 = 0,
     frames: u64 = 0,
     skipped: u64 = 0,
     wakeups: u64 = 0,
     bytes: u64 = 0,
     batches: u64 = 0,
+    /// Gaps between drawn frames while output was flowing (DT_PERF_STATS):
+    /// a histogram in 1 ms buckets (the last one is "255 ms or more").
+    gaps: [256]u32 = [_]u32{0} ** 256,
+    gap_max_ns: u64 = 0,
+    last_drawn: u64 = 0,
+    bytes_at_drawn: u64 = 0,
 
     pub fn due(self: *const Pacer, now: u64) bool {
         return now -% self.last_present >= self.frame_ns;
@@ -657,19 +662,66 @@ pub const Pacer = struct {
         self.last_present = now;
     }
 
+    /// A frame was drawn at `now`; counts the gap if output arrived since
+    /// the previous one.
+    pub fn drawn(self: *Pacer, now: u64) void {
+        if (self.last_drawn != 0 and self.bytes != self.bytes_at_drawn) {
+            const gap = now -% self.last_drawn;
+            self.gap_max_ns = @max(self.gap_max_ns, gap);
+            self.gaps[@min(gap / std.time.ns_per_ms, 255)] += 1;
+        }
+        self.last_drawn = now;
+        self.bytes_at_drawn = self.bytes;
+    }
+
+    /// Gap (ms) below which `q` (0..1) of the counted frame gaps fall.
+    pub fn gapQuantile(self: *const Pacer, q: f64) u64 {
+        var total: u64 = 0;
+        for (self.gaps) |g| total += g;
+        if (total == 0) return 0;
+        const want: u64 = @intFromFloat(@ceil(q * @as(f64, @floatFromInt(total))));
+        var seen: u64 = 0;
+        for (self.gaps, 0..) |g, i| {
+            seen += g;
+            if (seen >= want) return i + 1;
+        }
+        return 256;
+    }
+
     pub fn report(self: *const Pacer) void {
         std.debug.print("perf: {d} frames presented, {d} unchanged skipped, {d} wakeups, {d} bytes in {d} batches\n", .{ self.frames, self.skipped, self.wakeups, self.bytes, self.batches });
+        std.debug.print("perf: frame gaps while output flowed: p50 <{d} ms, p99 <{d} ms, max {d:.1} ms\n", .{ self.gapQuantile(0.5), self.gapQuantile(0.99), @as(f64, @floatFromInt(self.gap_max_ns)) / 1e6 });
     }
 };
 
+test "pacer frame gap histogram" {
+    var p = Pacer{ .frame_ns = 0 };
+    p.drawn(1 * std.time.ns_per_ms);
+    var t: u64 = 1 * std.time.ns_per_ms;
+    for (0..99) |_| {
+        p.bytes += 10;
+        t += 8 * std.time.ns_per_ms + 100;
+        p.drawn(t);
+    }
+    p.bytes += 10;
+    t += 40 * std.time.ns_per_ms;
+    p.drawn(t);
+    // No output since the last frame: not counted.
+    p.drawn(t + 500 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 9), p.gapQuantile(0.5));
+    try std.testing.expectEqual(@as(u64, 9), p.gapQuantile(0.99));
+    try std.testing.expectEqual(@as(u64, 41), p.gapQuantile(1.0));
+    try std.testing.expectEqual(@as(u64, 40 * std.time.ns_per_ms), p.gap_max_ns);
+}
+
 test "pacer waits for the next frame slot" {
-    var p = Pacer{ .frame_ns = 10 * std.time.ns_per_ms, .read_budget = 1 };
+    var p = Pacer{ .frame_ns = 10 * std.time.ns_per_ms };
     p.presented(100 * std.time.ns_per_ms);
     try std.testing.expect(!p.due(104 * std.time.ns_per_ms));
     try std.testing.expectEqual(@as(i32, 6), p.msUntilNext(104 * std.time.ns_per_ms));
     try std.testing.expect(p.due(110 * std.time.ns_per_ms));
     try std.testing.expectEqual(@as(i32, 0), p.msUntilNext(111 * std.time.ns_per_ms));
-    var u = Pacer{ .frame_ns = 0, .read_budget = 1 };
+    var u = Pacer{ .frame_ns = 0 };
     try std.testing.expect(u.due(0));
 }
 
