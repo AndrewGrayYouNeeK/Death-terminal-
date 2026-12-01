@@ -15,6 +15,7 @@ const events = @import("../platform/events.zig");
 const ui_mod = @import("ui.zig");
 const ai_controller = @import("ai_controller.zig");
 const plugin_bridge = @import("plugin_bridge.zig");
+pub const pty_reader = @import("pty_reader.zig");
 pub const layout = @import("layout.zig");
 pub const tabs_mod = @import("tabs.zig");
 
@@ -49,8 +50,9 @@ pub const Pane = struct {
     ssh_display: []u8 = &.{},
     /// Profile theme for this pane ("" = the window theme). Owned.
     theme_name: []u8 = &.{},
-    /// The last read stopped at the budget: more output is waiting.
-    backlog: bool = false,
+    /// Thread that reads and parses this pane's PTY (GUI only; started
+    /// by the GUI loop, stopped in `destroy`).
+    reader: ?*pty_reader.Reader = null,
     /// Output / bell since the pane was last looked at.
     activity: bool = false,
     bell: bool = false,
@@ -90,6 +92,9 @@ pub const Pane = struct {
     /// Frees the pane; returns the child's pid when it may still need
     /// reaping.
     pub fn destroy(self: *Pane, a: std.mem.Allocator) ?posix.pid_t {
+        // The reader must be gone before the terminal and its PTY are.
+        if (self.reader) |r| r.destroy();
+        self.reader = null;
         self.ui.deinit();
         self.ai.deinit();
         self.cells.deinit();

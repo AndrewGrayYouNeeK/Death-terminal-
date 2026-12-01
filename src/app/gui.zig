@@ -43,13 +43,11 @@ const time_travel = @import("../ghost/time_travel.zig");
 const muscle_mod = @import("../muscle/session.zig");
 const voice_mod = @import("../ai/voice.zig");
 
+const pty_reader = session.pty_reader;
 const Pane = session.Pane;
 const PaneId = session.PaneId;
 const Workspace = session.Workspace;
 
-const READ_BUFFER_SIZE: usize = 64 * 1024;
-/// Longest the loop parses one pane's output before servicing the rest.
-const READ_TIME_BUDGET_NS: u64 = 8 * std.time.ns_per_ms;
 const NOTICE_MS: i64 = 3000;
 /// Cells per keyboard resize step.
 const RESIZE_STEP: u16 = 2;
@@ -86,8 +84,6 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
     el.attachPresent(vk, &window);
     try el.installSignalHandlers();
 
-    const read_buf = try a.alloc(u8, READ_BUFFER_SIZE);
-    defer a.free(read_buf);
     var pace = el.Pacer{
         .frame_ns = el.frameNs(cfg.max_fps),
         .read_budget = @as(usize, cfg.read_budget_kb) * 1024,
@@ -100,6 +96,11 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
     var palette = cfg.palette();
     var watcher: ?config_watch.Watcher = if (loop.watch_path) |p| config_watch.Watcher.init(p) else null;
     defer if (watcher) |*w| w.deinit();
+
+    // Shared by the GUI thread and every pane's PTY reader. Declared before
+    // `ws` so the readers (stopped with their panes) are gone first.
+    var term_lock = try pty_reader.Lock.init();
+    defer term_lock.deinit();
 
     var ws = Workspace.init(a);
     defer ws.deinit();
@@ -144,7 +145,7 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
         .pace = &pace,
         .plugins = &plugins,
         .muscle = &muscle,
-        .read_buf = read_buf,
+        .term_lock = &term_lock,
         .share = &share,
         .ghost = ghost_hold.Hold.init(a),
         .voice = speaker,
@@ -212,26 +213,30 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
     defer fd_panes.deinit();
 
     while (!el.shutdown_requested.load(.seq_cst) and !gui.closing) {
+        // Sleep (and rasterise) without the terminals' lock.
+        term_lock.unlockGui();
+        gui.startReaders();
         fds.clearRetainingCapacity();
         fd_panes.clearRetainingCapacity();
         try fds.append(io.pollFd(window.connectionFd() orelse io.none, io.POLL.IN));
         try fds.append(io.pollFd(if (watcher) |w| w.fd else io.none, io.POLL.IN));
         try fds.append(io.pollFd(plugins.wakeFd(), io.POLL.IN));
-        var backlog = false;
         for (ws.panes.items) |p| {
-            try fds.append(io.pollFd(p.ptyFd(), io.POLL.IN));
+            // The PTY itself is polled by the pane's reader thread.
+            try fds.append(io.pollFd(io.none, io.POLL.IN));
             try fds.append(io.pollFd(p.ai.wakeFd(), io.POLL.IN));
             try fd_panes.append(p.id);
-            backlog = backlog or p.backlog;
         }
         try fds.append(io.pollFd(if (sig_pipe) |sp| sp[0] else io.none, io.POLL.IN));
+        const output_idx = fds.items.len;
+        try fds.append(io.pollFd(term_lock.wake.fd(), io.POLL.IN));
         var share_fds = [_]io.Fd{ io.none, io.none };
         const nshare = gui.share.fillPoll(&share_fds);
         for (share_fds[0..nshare]) |fd| try fds.append(io.pollFd(fd, io.POLL.IN));
 
         // Sleep until input, output or the next frame slot; with nothing to
         // do the timeout is infinite (no wakeups when idle).
-        var timeout: i32 = if (window.hasPending() or backlog)
+        var timeout: i32 = if (window.hasPending())
             0
         else if (gui.need_present or gui.force_present)
             pace.msUntilNext(el.nowNs())
@@ -251,8 +256,18 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
         }
         if (gui.share.host != null or gui.share.guest != null) timeout = el.minTimeout(timeout, 50);
         if (gui.syncBlink(std.time.milliTimestamp())) |ms| timeout = el.minTimeout(timeout, ms);
-        _ = window.wait(fds.items, timeout);
+        const ready = window.wait(fds.items, timeout);
         pace.wakeups += 1;
+        const output = fds.items[output_idx].revents & io.POLL.IN != 0;
+        if (output) term_lock.wake.drain();
+        // Woken only because a reader parsed more output, before the next
+        // frame slot: leave the terminals to the readers and sleep until
+        // the slot (the output is picked up then).
+        if (output and ready == 1 and !window.hasPending() and !pace.due(el.nowNs())) {
+            gui.need_present = true;
+            continue;
+        }
+        term_lock.lockGui();
 
         // AI workers.
         for (fd_panes.items, 0..) |id, i| {
@@ -321,11 +336,10 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
             }
         };
 
-        // PTY output, pane by pane.
-        for (fd_panes.items, 0..) |id, i| {
+        // PTY output the readers parsed since the last look, pane by pane.
+        for (fd_panes.items) |id| {
             const p = ws.pane(id) orelse continue;
-            const rev = fds.items[3 + 2 * i].revents;
-            const exited = try gui.readPane(p, rev);
+            const exited = try gui.afterOutput(p);
             if (exited) try gui.closePane(id);
             if (gui.closing) break;
         }
@@ -355,6 +369,7 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
             gui.force_present = false;
         }
     }
+    term_lock.unlockGui();
     if (gui.closing) std.debug.print("\nShell exited.\n", .{});
     if (env_mod.get("DT_PERF_STATS") != null) pace.report();
 }
@@ -426,7 +441,9 @@ const Gui = struct {
     muscle: *muscle_mod.Session,
     /// Scratch for a pane directory when the plugin track has no cwd yet.
     muscle_dir: [std.fs.max_path_bytes]u8 = undefined,
-    read_buf: []u8,
+    /// Terminals are shared with the PTY reader threads: the GUI holds this
+    /// lock from waking up until the frame is composed (see pty_reader.zig).
+    term_lock: *pty_reader.Lock,
     travel: travel_hub.Hub,
     share: *share_ctrl.Controller,
     /// Risky-command preview. Enter is held until Run, Cancel, or a snapshot.
@@ -573,6 +590,9 @@ const Gui = struct {
         v.selection_bg = self.palette.selection_bg;
         v.selection_fg = self.palette.selection_fg;
         if (comp.scrollbar) |sb| v.scrollbar = .{ .top = sb.top, .height = sb.height };
+        // Everything below works on the composed copy: let the readers
+        // parse while the frame is rasterised and presented.
+        self.term_lock.unlockGui();
         try self.frame.build(self.fonts, self.ws.cells.items, comp.rows, comp.cols, comp.cursor_row, comp.cursor_col, v);
         if (!self.frame.changed and !force) return false;
         switch (self.vk.presentFrame(self.frame, self.fonts)) {
@@ -991,53 +1011,32 @@ const Gui = struct {
 
     // ---------------------------------------------------------------- I/O
 
-    /// Parse what pane `p`'s PTY has (up to the budget). True = it exited.
-    fn readPane(self: *Gui, p: *Pane, revents: i16) !bool {
-        // A joined pane shows the host's grid. Drain the local shell so it
-        // cannot paint over that grid or fill the PTY buffer.
-        if (self.share.isGuest() and self.share.claims(p.id)) {
-            if (p.backlog or revents & io.POLL.IN != 0) {
-                const fd = p.ptyFd();
-                if (!io.isNone(fd)) while (true) {
-                    const n = io.read(fd, self.read_buf) catch break;
-                    if (n == 0) break;
-                };
-            }
-            return false;
-        }
-        if (!p.backlog and revents & io.POLL.IN == 0) {
-            return revents & (io.POLL.HUP | io.POLL.ERR) != 0;
-        }
-        const fd = p.ptyFd();
-        if (io.isNone(fd)) return true;
-        const s0 = el.nowNs();
-        var total: usize = 0;
-        p.backlog = false;
-        var exited = false;
-        while (true) {
-            const n = io.read(fd, self.read_buf) catch |err| switch (err) {
-                error.WouldBlock => break,
-                // Linux reports EIO on the master once the shell exits.
-                error.InputOutput => {
-                    exited = true;
-                    break;
-                },
-                else => return err,
+    /// Start a reader thread for every pane that has a PTY and none yet.
+    /// Called without the terminals' lock.
+    fn startReaders(self: *Gui) void {
+        for (self.ws.panes.items) |p| {
+            if (p.reader != null) continue;
+            if (p.term.getPtyFd() == null) continue;
+            p.reader = pty_reader.Reader.start(self.a, self.term_lock, p.term) catch |err| {
+                std.debug.print("pty reader for pane {d}: {s}\n", .{ p.id, @errorName(err) });
+                continue;
             };
-            if (n == 0) {
-                exited = true;
-                break;
-            }
-            try p.term.processOutput(self.read_buf[0..n]);
-            total += n;
-            if (total >= self.pace.read_budget or el.nowNs() - s0 >= READ_TIME_BUDGET_NS) {
-                p.backlog = true;
-                break;
-            }
         }
+    }
+
+    /// Pick up what pane `p`'s reader parsed since the last call (with the
+    /// terminals' lock held). True = its shell exited.
+    fn afterOutput(self: *Gui, p: *Pane) !bool {
+        const r = p.reader orelse return false;
+        // A joined pane shows the host's grid: its reader drains the local
+        // shell so it cannot paint over that grid or fill the PTY buffer.
+        r.discard.store(self.share.isGuest() and self.share.claims(p.id), .release);
+        if (!r.takePending()) return false;
+        const exited = r.exited.load(.acquire);
+        const total = r.bytes.swap(0, .monotonic);
+        self.pace.batches += r.batches.swap(0, .monotonic);
         if (total > 0) {
             self.pace.bytes += total;
-            self.pace.batches += 1;
             if (p.term.clipboard_ops.items.len > 0) {
                 const ops = try p.term.takeClipboardOps();
                 defer p.term.freeClipboardOps(ops);
