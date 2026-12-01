@@ -429,11 +429,15 @@ pub fn build(b: *std.Build) void {
         for (raw, list) |r, *l| l.* = r;
         break :blk list;
     };
+    // `zig build test -Dtsan=true -Dtest-filter=reader`: ThreadSanitizer
+    // (Linux/macOS) for the PTY reader threads.
+    const tsan = b.option(bool, "tsan", "Build the unit tests with ThreadSanitizer") orelse false;
     const unit_tests = b.addTest(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .filters = test_filters,
+        .sanitize_thread = if (tsan) true else null,
     });
     addPlatform(b, unit_tests, target);
     addFonts(b, unit_tests);

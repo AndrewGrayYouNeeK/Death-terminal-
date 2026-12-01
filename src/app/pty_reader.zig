@@ -125,7 +125,11 @@ pub const Reader = struct {
 
     /// Start reading `term`'s PTY. The fd must be non-blocking.
     pub fn start(allocator: std.mem.Allocator, lock: *Lock, term: *Terminal) !*Reader {
-        const fd = term.getPtyFd() orelse return error.NoPty;
+        return startFd(allocator, lock, term, term.getPtyFd() orelse return error.NoPty);
+    }
+
+    /// Start parsing what arrives on `fd` (non-blocking) into `term`.
+    pub fn startFd(allocator: std.mem.Allocator, lock: *Lock, term: *Terminal, fd: io.Fd) !*Reader {
         const r = try allocator.create(Reader);
         errdefer allocator.destroy(r);
         const buf = try allocator.alloc(u8, read_size);
@@ -144,7 +148,7 @@ pub const Reader = struct {
         self.stop_wake.signal();
         Futex.wake(&self.lock.gui_wants, std.math.maxInt(u32));
         Futex.wake(&self.lock.released, std.math.maxInt(u32));
-        if (self.thread) |t| t.join();
+        if (self.thread) |th| th.join();
         self.stop_wake.deinit();
         self.allocator.free(self.buf);
         self.allocator.destroy(self);
@@ -247,3 +251,189 @@ pub const Reader = struct {
         return false;
     }
 };
+
+// ------------------------------------------------------------------ tests
+
+const builtin = @import("builtin");
+const posix = std.posix;
+const t = std.testing;
+
+/// Output with long and short lines, colours, cursor moves and erases.
+fn floodData(a: std.mem.Allocator, lines: usize) ![]u8 {
+    var out = std.ArrayList(u8).init(a);
+    errdefer out.deinit();
+    var i: usize = 0;
+    while (i < lines) : (i += 1) {
+        switch (i % 5) {
+            0 => try out.writer().print("line {d:0>7} \x1b[31mred\x1b[0m and some plain text to wrap around the edge of the screen\r\n", .{i}),
+            1 => try out.writer().print("\x1b[1;44mbold {d}\x1b[0m\x1b[K\r\n", .{i}),
+            2 => try out.writer().print("{d}\x1b[5D\x1b[2Cx\r\n", .{i}),
+            3 => try out.writer().print("\xe6\x97\xa5\xe6\x9c\xac {d} \xf0\x9f\x98\x80\r\n", .{i}),
+            else => try out.writer().print("y\r\n", .{}),
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+fn screenText(term: *const Terminal, buf: *std.ArrayList(u8)) !void {
+    buf.clearRetainingCapacity();
+    var r: u16 = 0;
+    while (r < term.rows) : (r += 1) {
+        for (term.screenRow(r)) |c| try buf.writer().print("{u}", .{if (c.char == 0) ' ' else c.char});
+        try buf.append('\n');
+    }
+}
+
+const Writer = struct {
+    fn run(fd: posix.fd_t, data: []const u8) void {
+        var off: usize = 0;
+        while (off < data.len) {
+            // Uneven chunks, like a real program's writes.
+            const want = @min(data.len - off, 1 + (off * 7919) % 9000);
+            const n = posix.write(fd, data[off..][0..want]) catch |err| switch (err) {
+                error.WouldBlock => {
+                    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+                    _ = posix.poll(&fds, 100) catch {};
+                    continue;
+                },
+                else => return,
+            };
+            off += n;
+        }
+        posix.close(fd);
+    }
+};
+
+test "reader parses a flood while the GUI snapshots: same screen as a serial parse, GUI never starved" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    const data = try floodData(a, 60_000);
+    defer a.free(data);
+
+    var expect = try Terminal.initBuffer(a, 24, 80, 1000);
+    defer expect.deinit();
+    try expect.processOutput(data);
+
+    var term = try Terminal.initBuffer(a, 24, 80, 1000);
+    defer term.deinit();
+    var lock = try Lock.init();
+    defer lock.deinit();
+    const p = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer posix.close(p[0]);
+    const reader = try Reader.startFd(a, &lock, &term, p[0]);
+    defer reader.destroy();
+    const wt = try std.Thread.spawn(.{}, Writer.run, .{ p[1], data });
+    defer wt.join();
+
+    var snap = std.ArrayList(u8).init(a);
+    defer snap.deinit();
+    var snapshots: usize = 0;
+    var worst_wait: u64 = 0;
+    var wakes: usize = 0;
+    const deadline = std.time.milliTimestamp() + 60_000;
+    while (!reader.exited.load(.acquire)) {
+        try t.expect(std.time.milliTimestamp() < deadline);
+        // Sleep like the GUI does: on the wake fd, with a frame timeout.
+        var fds = [_]io.PollFd{io.pollFd(lock.wake.fd(), io.POLL.IN)};
+        if (io.poll(&fds, 8) > 0) {
+            lock.wake.drain();
+            wakes += 1;
+        }
+        const t0 = std.time.nanoTimestamp();
+        lock.lockGui();
+        worst_wait = @max(worst_wait, @as(u64, @intCast(std.time.nanoTimestamp() - t0)));
+        // Snapshot the screen and check the state is consistent.
+        try t.expect(term.cursor_row < term.rows);
+        try t.expect(term.cursor_col <= term.cols);
+        try screenText(&term, &snap);
+        snapshots += 1;
+        _ = reader.takePending();
+        lock.unlockGui();
+    }
+    // Final state: identical to parsing everything in one go.
+    var want = std.ArrayList(u8).init(a);
+    defer want.deinit();
+    lock.lockGui();
+    try screenText(&term, &snap);
+    lock.unlockGui();
+    try screenText(&expect, &want);
+    try t.expectEqualStrings(want.items, snap.items);
+    try t.expectEqual(@as(u64, data.len), reader.bytes.load(.acquire));
+    try t.expect(snapshots > 3);
+    try t.expect(wakes > 0);
+    // A reader gives the lock up within one slice when the GUI asks.
+    // Generous bound for loaded CI machines.
+    try t.expect(worst_wait < 100 * std.time.ns_per_ms);
+    std.debug.print("reader stress: {d} KiB, {d} snapshots, {d} wakes, worst GUI lock wait {d:.2} ms\n", .{ data.len / 1024, snapshots, wakes, @as(f64, @floatFromInt(worst_wait)) / 1e6 });
+}
+
+test "reader stops promptly while the GUI holds the lock, and on an idle fd" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    var term = try Terminal.initBuffer(a, 5, 20, 10);
+    defer term.deinit();
+    var lock = try Lock.init();
+    defer lock.deinit();
+    const p = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer posix.close(p[0]);
+    defer posix.close(p[1]);
+    // Idle: the thread sits in poll().
+    const idle = try Reader.startFd(a, &lock, &term, p[0]);
+    std.time.sleep(5 * std.time.ns_per_ms);
+    idle.destroy();
+    // Busy and blocked: output waiting, GUI holding the lock.
+    const busy = try Reader.startFd(a, &lock, &term, p[0]);
+    lock.lockGui();
+    _ = try posix.write(p[1], "hello\r\n");
+    std.time.sleep(5 * std.time.ns_per_ms);
+    const t0 = std.time.milliTimestamp();
+    busy.destroy();
+    try t.expect(std.time.milliTimestamp() - t0 < 1000);
+    lock.unlockGui();
+}
+
+test "reader on a real PTY: resize, input and exit during a flood" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const pty_mod = @import("../terminal/pty.zig");
+    const a = t.allocator;
+    var term = try Terminal.initBuffer(a, 24, 80, 5000);
+    defer term.deinit();
+    var pty = try pty_mod.PTY.open();
+    try pty.setWindowSize(24, 80);
+    try pty.spawnShell(a, .{ .program = "/bin/sh", .args = &.{ "-c", "seq 1 200000; printf 'END\\n'" } });
+    term.pty = pty;
+    defer if (term.pty) |*tp| if (tp.child_pid) |pid| {
+        _ = posix.waitpid(pid, 0);
+        tp.child_pid = null;
+    };
+    const fd = term.getPtyFd().?;
+    const fl = try posix.fcntl(fd, posix.F.GETFL, 0);
+    _ = try posix.fcntl(fd, posix.F.SETFL, fl | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
+    var lock = try Lock.init();
+    defer lock.deinit();
+    const reader = try Reader.start(a, &lock, &term);
+    defer reader.destroy();
+    var step: u16 = 0;
+    const deadline = std.time.milliTimestamp() + 60_000;
+    while (!reader.exited.load(.acquire)) : (step += 1) {
+        try t.expect(std.time.milliTimestamp() < deadline);
+        var fds = [_]io.PollFd{io.pollFd(lock.wake.fd(), io.POLL.IN)};
+        if (io.poll(&fds, 4) > 0) lock.wake.drain();
+        lock.lockGui();
+        // A window drag: live resizes, then the deferred full reflow.
+        if (step % 3 == 0) try term.resizeLive(24, 60 + (step % 40));
+        if (step % 50 == 49) try term.resize(24, 80);
+        if (step % 7 == 0) term.write("") catch {};
+        try t.expect(term.cursor_row < term.rows);
+        _ = reader.takePending();
+        lock.unlockGui();
+    }
+    lock.lockGui();
+    defer lock.unlockGui();
+    try term.resize(24, 80);
+    var snap = std.ArrayList(u8).init(a);
+    defer snap.deinit();
+    try screenText(&term, &snap);
+    try t.expect(std.mem.indexOf(u8, snap.items, "200000") != null);
+    try t.expect(std.mem.indexOf(u8, snap.items, "END") != null);
+}

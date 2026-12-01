@@ -556,6 +556,7 @@ test {
     _ = @import("terminal/color.zig");
     _ = @import("terminal/pty.zig");
     _ = @import("terminal/pty_itest.zig");
+    _ = @import("app/pty_reader.zig");
     _ = @import("terminal/input.zig");
     _ = @import("renderer/vulkan_renderer.zig");
     _ = @import("renderer/loader.zig");
