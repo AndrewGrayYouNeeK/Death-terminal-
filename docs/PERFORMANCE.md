@@ -6,15 +6,25 @@ Run `zig build bench` (always ReleaseFast) to reproduce the micro-benchmarks;
 
 ## How a frame is produced
 
-1. **Sleep.** The GUI loop blocks in `poll()` on the PTY and the window
-   connection. With nothing pending the timeout is infinite, so an idle
-   terminal makes no wakeups and uses no CPU (there are no timers: the cursor
-   does not blink).
-2. **Coalesced PTY reads.** When the PTY is readable the loop reads 64 KiB at
-   a time and parses until the PTY is empty, `read_budget_kb` (default 1 MiB)
-   has been parsed, or about 8 ms have passed. Then it handles window events
-   (keys, mouse, resize) before parsing more. With `cat bigfile` or `yes`
-   running, input is never more than one batch behind.
+1. **Sleep.** The GUI loop blocks in `poll()` on the window connection and
+   one wake pipe shared by the PTY readers. With nothing pending the timeout
+   is infinite, so an idle terminal makes no wakeups and uses no CPU (there
+   are no timers: the cursor does not blink).
+2. **PTY reader threads.** Every pane has its own thread
+   (`src/app/pty_reader.zig`) that blocks in `poll()` on its PTY, reads 64 KiB
+   at a time and parses into the pane's `Terminal`. All terminals of a window
+   share one lock. The GUI holds it while it handles events, input, resize,
+   selection and plugins and while it composes the frame, and releases it
+   before rasterising and presenting (those work on the composed copy) and
+   while it sleeps. A reader holds it only to parse: 16 KiB slices, at most
+   2 ms or `read_budget_kb` per hold, and it lets go after the current slice
+   as soon as the GUI asks for the lock. Readers never block on the mutex
+   itself (they try-lock and sleep on a futex), so the GUI can stop and join
+   a reader while it holds the lock (closing a pane). A reader wakes the GUI
+   only when its pane goes from "nothing new" to "output pending"; if the
+   next frame isn't due yet, the GUI goes back to sleep without taking the
+   lock, so a flood costs about one GUI wakeup per frame. With `cat bigfile`
+   or `yes` running, a key press waits at most for one 16 KiB slice.
 3. **Pacing.** A redraw happens at most every `1/max_fps` s (default 120)
    while output streams, and only if something changed. Expose and resize
    force a redraw.
@@ -90,6 +100,49 @@ the seq file takes 1.89 s, the base64 file 0.45 s and `yes` gives 4.7 MB/s.
 So `cat` now runs at the speed of the kernel PTY. Input latency under load was
 already fine before (the old loop serviced the window after every 4 KiB read);
 the change is that output no longer takes 10–40× longer than it should.
+
+### PTY reader threads
+
+Before: `main` at ce11d20 (PTY read and parsed on the GUI thread, 1 MiB /
+8 ms per batch). After: reader threads. Both ReleaseFast, with the
+frame-gap stats commit, on the same VM (Xvfb, llvmpipe, 80×24), runs
+interleaved A/B, median of 3 (echo: 7 before / 6 after) with min–max.
+The harness is in the PR description.
+
+| Test | Before | After |
+|---|---:|---:|
+| `cat` 22.9 MB `seq 1 3000000`, MiB/s | 7.7 (7.3–8.6) | **11.7** (11.7–11.9) |
+| `cat` 29.7 MB base64, MiB/s | 34.9 (32.3–37.7) | **58.9** (58.7–59.3) |
+| `timeout 5 yes`, MiB/s | 4.2 (4.1–4.2) | **4.9** (4.8–5.8) |
+| `yes`: GUI loop wakeups in 5 s | 10 731 (9 996–12 655) | **803** (773–811) |
+| `yes`: frames composed per s | 82 | 79 |
+| seq flood, frame gap p99 / max, ms | 21 / 23.6 | **19 / 19.1** |
+| base64 flood, frame gap p99 / max, ms | 24 / 23.5 | **19 / 18.5** |
+| Key echo during a 10 s flood (78-col lines), p50 / p90 / max, ms | 8.4 / 15.7 / 17.1 | **3.0 / 8.1 / 9.5** |
+| Frame gap during that flood, p50 / p99 / max, ms | 23 / 40 / 48.4 | **17 / 27 / 34.8** |
+| Key echo with no output, p50 / max, ms | 2.9 / 4.5 | 3.0 / 4.5 |
+| Idle 10 s (`strace -c -f`), syscalls | 90 (90–110) | 90 (90–108) |
+| Idle 10 s, CPU ticks | 0–1 | 0–1 |
+
+The parser itself is unchanged: `zig build bench` gives `yes` 42.1 → 40.4
+and `seq` 82.6 → 77.5 MiB/s on the same code (run-to-run noise).
+
+Frame gaps are the times between drawn frames while output flowed
+(`DT_PERF_STATS=1` prints them). Key echo is timed from `xdotool key` to the
+byte arriving at a raw-mode program that is flooding the screen. The idle
+syscalls are the 1 Hz status-bar clock (poll/read/recvmsg/mmap); the GUI
+skips the futex wake when no reader waits, so the extra thread adds none.
+The `yes` frame-gap max is higher after (87 vs 69 ms) only because
+all-`y` screens are identical: about half the composed frames are skipped
+as unchanged in both builds, and those don't count as drawn.
+
+Thread safety: `zig build test` runs a stress test (a writer floods a pipe
+with SGR/UTF-8/cursor output while a GUI-like thread snapshots the screen
+under the lock; the final screen must equal a serial parse, and the GUI's
+worst lock wait is reported: 4–5 ms), a stop-while-locked test and a real-PTY
+test that resizes (`resizeLive` and full) during `seq 1 200000`.
+`zig build test -Dtsan=true -Dtest-filter=reader` runs them under
+ThreadSanitizer (clean).
 
 ### `zig build bench` (120×50 grid, 10 k scrollback)
 
@@ -248,6 +301,14 @@ It has not been timed on those systems.
 
 ## Known limits
 
+- The TUI/headless mode (`--headless` / `--tui`) still reads its PTY on its one thread.
+- PTY reader threads were measured on Linux only. macOS (Cocoa's waiter
+  thread polls the readers' wake pipe) and Windows (ConPTY output through a
+  socket, wake via a socket pair) are compile-checked but not yet run on
+  those systems.
+- `yes` and `cat` throughput in the GUI is bound by the kernel PTY and the
+  program writing, not the parser (`zig build bench` parses `yes` at
+  ~38 MiB/s).
 - Short-line floods: each screen row tracks how far it has been written
   (`hi_primary` / `hi_alt` in terminal.zig; cells past it are exactly blank).
   Newline, scroll and default-background erases clear only that used part,
