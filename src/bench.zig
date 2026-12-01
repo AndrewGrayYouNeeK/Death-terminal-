@@ -92,11 +92,14 @@ pub fn main() !void {
 
     // `zig build bench -- frames` skips the (slow) parser section.
     var frames_only = false;
+    var atlas_only = false;
     var args = try std.process.argsWithAllocator(alloc);
     defer args.deinit();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "frames")) frames_only = true;
+        if (std.mem.eql(u8, arg, "atlas")) atlas_only = true;
     }
+    if (atlas_only) return @import("bench_atlas.zig").run(alloc, out);
     const size: usize = if (frames_only) 0 else 32 * 1024 * 1024;
     try out.print("Cell = {d} bytes\n\n", .{@sizeOf(terminal.Cell)});
     try out.print("## Parser / emulator throughput (120x50, 10k scrollback, 64 KiB chunks)\n\n| workload | MiB | seconds | MiB/s |\n|---|---:|---:|---:|\n", .{});
