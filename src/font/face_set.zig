@@ -668,3 +668,20 @@ test "rasterize renders an ASCII glyph inside the cell" {
     for (bm.data) |p| lit += @intFromBool(p > 128);
     try std.testing.expect(lit > 10);
 }
+
+test "fallback: neighbours in a Unicode block reuse the block's face" {
+    if (!cmod.available) return error.SkipZigTest;
+    const fs = try FaceSet.init(std.testing.allocator, .{});
+    defer fs.deinit();
+    const first = fs.resolve(0x4E00, .regular, false);
+    if (first.face == no_face or fs.isPrimaryFace(first.face)) return error.SkipZigTest;
+    const sys0 = fs.lookups.system;
+    const hits0 = fs.lookups.block_hits;
+    var cp: u21 = 0x4E01;
+    while (cp < 0x4E40) : (cp += 1) {
+        const r = fs.resolve(cp, .regular, false);
+        try std.testing.expectEqual(first.face, r.face);
+    }
+    try std.testing.expectEqual(sys0, fs.lookups.system);
+    try std.testing.expect(fs.lookups.block_hits >= hits0 + 0x3F);
+}

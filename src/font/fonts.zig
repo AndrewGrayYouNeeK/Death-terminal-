@@ -623,3 +623,110 @@ test "ligature-capable font keeps one glyph per cell for -> and ==" {
     try f.layoutRow(rowFrom(&.{'-'}, &lone), &out2);
     try std.testing.expect(!std.meta.eql(out.items[0].glyph.rect, out2.items[0].glyph.rect));
 }
+
+test "LRU eviction under pressure: no resets, every glyph of the frame intact" {
+    // 64x64 atlas holds 32 retro cells; 94 printable glyphs cycle through it.
+    var f = try Fonts.init(std.testing.allocator, .{ .retro = true, .atlas_initial = 64, .atlas_max = 64 });
+    defer f.deinit();
+    const w = f.raster_metrics.cell_w;
+    const h = f.raster_metrics.cell_h;
+    const want = try std.testing.allocator.alloc(u8, @as(usize, w) * h);
+    defer std.testing.allocator.free(want);
+    var frame_no: u21 = 0;
+    while (frame_no < 40) : (frame_no += 1) {
+        f.beginFrame();
+        var got: [20]Glyph = undefined;
+        var cps: [20]u21 = undefined;
+        for (&got, &cps, 0..) |*g, *cp, i| {
+            cp.* = '!' + @as(u21, @intCast((frame_no * 7 + i * 3) % 94));
+            g.* = try f.retroGlyph(cp.*);
+        }
+        for (got, cps) |g, cp| {
+            retro.render(cp, w, h, want);
+            var y: u32 = 0;
+            while (y < h) : (y += 1) {
+                var x: u32 = 0;
+                while (x < w) : (x += 1) {
+                    try std.testing.expectEqual(want[y * w + x], f.atlas.texel(g.rect.x + x, g.rect.y + y)[3]);
+                }
+            }
+        }
+    }
+    try std.testing.expect(f.atlas.stats.evictions > 0);
+    try std.testing.expectEqual(@as(u64, 0), f.atlas.stats.resets);
+}
+
+test "colour glyphs live in the RGBA atlas, text in the coverage atlas" {
+    var f = try Fonts.init(std.testing.allocator, .{ .retro = true });
+    defer f.deinit();
+    f.beginFrame();
+    const rgba = [_]u8{ 255, 0, 0, 255 } ** 4;
+    const cg = try f.store(0xC0105, 2, 2, 0, 0, true, &rgba);
+    try std.testing.expect(cg.colored);
+    try std.testing.expect(cg.handle() & (1 << 31) != 0);
+    try std.testing.expectEqual(atlas_mod.Format.rgba, f.color_atlas.format);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &f.color_atlas.texel(cg.rect.x, cg.rect.y));
+    const t = try f.sprite(0x2588, 1);
+    try std.testing.expect(!t.colored);
+    try std.testing.expect(t.handle() & (1 << 31) == 0);
+    try std.testing.expectEqual(atlas_mod.Format.gray, f.atlas.format);
+    try std.testing.expectEqual(@as(u8, 255), f.atlas.texel(t.rect.x, t.rect.y)[3]);
+}
+
+test "zoom: old glyphs drawn scaled until settle, then re-rasterized without a wipe" {
+    if (!cmod.available) return error.SkipZigTest;
+    var f = try Fonts.init(std.testing.allocator, .{});
+    defer f.deinit();
+    if (f.isRetro()) return error.SkipZigTest;
+    const fs = f.faces.?;
+    const px0 = fs.px;
+    const gen0 = f.raster_gen;
+    f.beginFrame();
+    var cells: [3]Cell = undefined;
+    _ = rowFrom(&.{ 'a', 'b', 'c' }, &cells);
+    var out = std.ArrayList(Positioned).init(std.testing.allocator);
+    defer out.deinit();
+    try f.layoutRow(&cells, &out);
+    const live0 = f.atlas.liveSlots();
+
+    // Burst: metrics follow at once, rasterization does not.
+    try std.testing.expect(try f.zoom(1));
+    _ = try f.zoom(1);
+    try std.testing.expect(f.zoom_pending);
+    try std.testing.expect(f.glyph_scale > 1);
+    try std.testing.expectEqual(px0, fs.px);
+    try std.testing.expectEqual(gen0, f.raster_gen);
+    try std.testing.expect(f.metrics.cell_h > f.raster_metrics.cell_h);
+    const predicted = f.metrics;
+
+    try std.testing.expect(try f.settleZoom());
+    try std.testing.expect(!f.zoom_pending);
+    try std.testing.expectEqual(@as(f32, 1), f.glyph_scale);
+    try std.testing.expect(fs.px > px0);
+    try std.testing.expectEqual(gen0 +% 1, f.raster_gen);
+    try std.testing.expectEqual(predicted.cell_w, f.metrics.cell_w);
+    try std.testing.expectEqual(predicted.cell_h, f.metrics.cell_h);
+    // No wipe: old slots are orphaned, nothing live until the next frame.
+    try std.testing.expectEqual(@as(u64, 0), f.atlas.stats.resets);
+    try std.testing.expect(live0 > 0);
+    try std.testing.expectEqual(@as(usize, 0), f.atlas.liveSlots());
+    f.beginFrame();
+    out.clearRetainingCapacity();
+    try f.layoutRow(cells[0..1], &out);
+    try std.testing.expectEqual(@as(usize, 1), f.atlas.liveSlots());
+    try std.testing.expect(!(try f.settleZoom()));
+}
+
+test "zoom back to the rasterized size cancels the pending settle" {
+    if (!cmod.available) return error.SkipZigTest;
+    var f = try Fonts.init(std.testing.allocator, .{});
+    defer f.deinit();
+    if (f.isRetro()) return error.SkipZigTest;
+    const m0 = f.metrics;
+    _ = try f.zoom(1);
+    try std.testing.expect(f.zoom_pending);
+    _ = try f.zoom(-1);
+    try std.testing.expect(!f.zoom_pending);
+    try std.testing.expectEqual(m0.cell_w, f.metrics.cell_w);
+    try std.testing.expectEqual(m0.cell_h, f.metrics.cell_h);
+}

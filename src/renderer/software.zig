@@ -230,3 +230,27 @@ test "blendOver mixes premultiplied coverage" {
     try std.testing.expectEqual(@as(u32, 0xFF808080), blendOver(0xFF000000, .{ 128, 128, 128, 128 }));
     try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), blendOver(0xFF123456, .{ 255, 255, 255, 255 }));
 }
+
+test "colour glyphs are drawn untinted from the RGBA atlas" {
+    var f = try Fonts.init(std.testing.allocator, .{ .retro = true });
+    defer f.deinit();
+    f.beginFrame();
+    const got = (try f.color_atlas.alloc(2, 2, 0xE0)).?;
+    // Straight alpha: opaque orange, then half-transparent orange.
+    f.color_atlas.write(got.rect, &([_]u8{ 255, 128, 0, 255 } ** 2 ++ [_]u8{ 255, 128, 0, 128 } ** 2));
+    var px: [2][2]u32 = undefined;
+    for ([_]u32{ 0xFFFFFF, 0x00FF00 }, 0..) |fg, i| {
+        var fr = frame_mod.Frame.init(std.testing.allocator);
+        defer fr.deinit();
+        try fr.quads.append(.{ .x = 0, .y = 0, .w = 2, .h = 2, .u = @floatFromInt(got.rect.x), .v = @floatFromInt(got.rect.y), .uw = 2, .vh = 2, .rgb = fg, .kind = .colored });
+        var r = try SoftwareRenderer.init(std.testing.allocator, 1, 1, .{ .w = 2, .h = 2 });
+        defer r.deinit();
+        @memset(r.pixels, 0xFF000000);
+        for (fr.quads.items) |q| r.drawQuad(q, &f, 0, r.height);
+        px[i] = .{ r.pixels[0], r.pixels[2] };
+    }
+    // Same pixels whatever the cell colour; edges are not darkened twice.
+    try std.testing.expectEqual(px[0], px[1]);
+    try std.testing.expectEqual(@as(u32, 0xFFFF8000), px[0][0]);
+    try std.testing.expectEqual(@as(u32, 0xFF804000), px[0][1]);
+}

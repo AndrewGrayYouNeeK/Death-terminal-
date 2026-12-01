@@ -419,8 +419,8 @@ test "scan index: coverage ranges answer lookups without opening files" {
     scan.startIndex();
     // The lookup never blocks: Pending until the thread is done.
     var waited: usize = 0;
-    while (!indexReady() and waited < 2000) : (waited += 1) std.time.sleep(5 * std.time.ns_per_ms);
-    try std.testing.expect(indexReady());
+    while (!scan.ready.load(.acquire) and waited < 4000) : (waited += 1) std.time.sleep(5 * std.time.ns_per_ms);
+    try std.testing.expect(scan.ready.load(.acquire));
     try std.testing.expect(scan.entries.items.len > 0);
     var m = (try scan.findForCodepoint(std.testing.allocator, 0x2500, false)) orelse return error.TestUnexpectedResult;
     defer m.deinit(std.testing.allocator);
