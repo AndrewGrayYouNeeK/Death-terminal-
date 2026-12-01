@@ -347,7 +347,10 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
         if (!gui.closing and (gui.need_present or gui.force_present) and pace.due(el.nowNs())) {
             const drawn = try gui.present(gui.force_present);
             pace.presented(el.nowNs());
-            if (drawn) pace.frames += 1 else pace.skipped += 1;
+            if (drawn) {
+                pace.frames += 1;
+                pace.drawn(el.nowNs());
+            } else pace.skipped += 1;
             gui.need_present = false;
             gui.force_present = false;
         }
