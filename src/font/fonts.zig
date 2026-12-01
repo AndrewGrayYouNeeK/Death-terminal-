@@ -631,7 +631,8 @@ test "ligature-capable font keeps one glyph per cell for -> and ==" {
 }
 
 test "LRU eviction under pressure: no resets, every glyph of the frame intact" {
-    // 64x64 atlas holds 32 retro cells; 94 printable glyphs cycle through it.
+    // 64x64 atlas holds 18 retro cells (10x20 slots); 94 printable glyphs
+    // cycle through it, 14 per frame.
     var f = try Fonts.init(std.testing.allocator, .{ .retro = true, .atlas_initial = 64, .atlas_max = 64 });
     defer f.deinit();
     const w = f.raster_metrics.cell_w;
@@ -641,8 +642,8 @@ test "LRU eviction under pressure: no resets, every glyph of the frame intact" {
     var frame_no: u21 = 0;
     while (frame_no < 40) : (frame_no += 1) {
         f.beginFrame();
-        var got: [20]Glyph = undefined;
-        var cps: [20]u21 = undefined;
+        var got: [14]Glyph = undefined;
+        var cps: [14]u21 = undefined;
         for (&got, &cps, 0..) |*g, *cp, i| {
             cp.* = '!' + @as(u21, @intCast((frame_no * 7 + i * 3) % 94));
             g.* = try f.retroGlyph(cp.*);

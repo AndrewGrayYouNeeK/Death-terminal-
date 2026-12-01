@@ -823,21 +823,21 @@ fn heldPins(fr: *const Frame) usize {
 test "frame: retained rows pin their glyphs and rebuilds keep pins balanced" {
     var f = try Fonts.init(std.testing.allocator, .{ .retro = true, .atlas_initial = 64, .atlas_max = 64 });
     defer f.deinit();
-    // 64x64 holds 21 padded 8x16 cells: 12 pinned + 6 new fit, so the
+    // 64x64 holds 18 padded 8x16 cells: 10 pinned + 5 new fit, so the
     // changing row forces evictions.
-    var cells: [2 * 6]Cell = undefined;
-    testCells("abcdefghijkl", &cells);
+    var cells: [2 * 5]Cell = undefined;
+    testCells("abcdefghij", &cells);
     var fr = Frame.init(std.testing.allocator);
     defer fr.deinit();
-    try fr.build(&f, &cells, 2, 6, 0, 0, .{ .cursor_visible = false });
+    try fr.build(&f, &cells, 2, 5, 0, 0, .{ .cursor_visible = false });
     try std.testing.expect(heldPins(&fr) > 0);
     try std.testing.expectEqual(heldPins(&fr), pinnedRefs(&f));
     // Rewrite one row many times with fresh glyphs: the other rows stay
     // pinned (and intact) while the atlas evicts for the changing one.
     var round: u8 = 0;
     while (round < 30) : (round += 1) {
-        for (cells[6..12], 0..) |*c, i| c.char = '!' + @as(u21, (round * 5 + @as(u21, @intCast(i))) % 90);
-        try fr.build(&f, &cells, 2, 6, 0, 0, .{ .cursor_visible = false });
+        for (cells[5..10], 0..) |*c, i| c.char = '!' + @as(u21, (round * 5 + @as(u21, @intCast(i))) % 90);
+        try fr.build(&f, &cells, 2, 5, 0, 0, .{ .cursor_visible = false });
         try std.testing.expectEqual(heldPins(&fr), pinnedRefs(&f));
     }
     try std.testing.expect(f.atlas.stats.evictions > 0);

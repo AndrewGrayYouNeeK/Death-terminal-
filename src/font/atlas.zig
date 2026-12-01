@@ -147,10 +147,10 @@ pub const Atlas = struct {
 
     // ------------------------------------------------------------ LRU list
 
-    /// Slot widths are rounded up to 4 px so glyphs of nearly the same
-    /// width share slots.
+    /// Slot widths are rounded up to 2 px so glyphs of nearly the same
+    /// width share slots (and LRU lists) without wasting much room.
     pub fn wclass(pw: u32) u32 {
-        return (pw + 3) / 4 * 4;
+        return (pw + 1) / 2 * 2;
     }
 
     /// Free slots are listed per (height bucket, width class): the head of
@@ -328,7 +328,7 @@ pub const Atlas = struct {
     fn reuse(self: *Atlas, pw: u32, cls: u32) ?u32 {
         // Exact width class first, then wider ones (up to 2x).
         var wc = pw;
-        while (wc <= pw * 2 and wc <= self.size) : (wc += 4) {
+        while (wc <= pw * 2 and wc <= self.size) : (wc += 2) {
             if (self.reuseFrom(listKey(cls, wc), pw)) |i| return i;
         }
         return null;
