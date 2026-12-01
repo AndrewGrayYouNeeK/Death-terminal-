@@ -115,6 +115,10 @@ pub const SoftwareRenderer = struct {
         const sx: f32 = if (w > 0) q.uw / @as(f32, @floatFromInt(w)) else 1;
         const sy: f32 = if (h > 0) q.vh / @as(f32, @floatFromInt(h)) else 1;
         const unscaled = sx == 1 and sy == 1;
+        const fr_: u32 = (q.rgb >> 16) & 0xFF;
+        const fg_: u32 = (q.rgb >> 8) & 0xFF;
+        const fb_: u32 = q.rgb & 0xFF;
+        if (q.kind == .mono and unscaled) return self.drawCoverage(q.rgb, atlas, x0, y0, w, h, tu0, tv0, clip_y0, clip_y1);
         var dy: i64 = 0;
         while (dy < h) : (dy += 1) {
             const py = y0 + dy;
@@ -130,14 +134,21 @@ pub const SoftwareRenderer = struct {
                         const tx = if (unscaled) tu0 + dx else tu0 + @as(i64, @intFromFloat(@as(f32, @floatFromInt(dx)) * sx));
                         const ty = if (unscaled) tv0 + dy else tv0 + @as(i64, @intFromFloat(@as(f32, @floatFromInt(dy)) * sy));
                         if (tx < 0 or ty < 0 or tx >= atlas.size or ty >= atlas.size) continue;
-                        const t = atlas.texel(@intCast(tx), @intCast(ty));
+                        const ti = @as(usize, @intCast(ty)) * atlas.size + @as(usize, @intCast(tx));
+                        if (q.kind == .mono) {
+                            // Coverage atlas: one byte per texel.
+                            const a: u32 = atlas.pixels[ti];
+                            if (a == 0) continue;
+                            if (a == 255) {
+                                self.pixels[idx] = 0xFF000000 | (q.rgb & 0xFFFFFF);
+                                continue;
+                            }
+                            self.pixels[idx] = blendOver(self.pixels[idx], .{ fr_ * a / 255, fg_ * a / 255, fb_ * a / 255, a });
+                            continue;
+                        }
+                        const t = atlas.pixels[ti * 4 ..][0..4].*;
                         if (t[3] == 0) continue;
-                        const src: [4]u32 = if (q.kind == .mono) .{
-                            ((q.rgb >> 16) & 0xFF) * t[3] / 255,
-                            ((q.rgb >> 8) & 0xFF) * t[3] / 255,
-                            (q.rgb & 0xFF) * t[3] / 255,
-                            t[3],
-                        } else .{
+                        const src: [4]u32 = .{
                             // Colour atlas holds straight alpha; never tinted.
                             @as(u32, t[0]) * t[3] / 255,
                             @as(u32, t[1]) * t[3] / 255,
@@ -147,6 +158,31 @@ pub const SoftwareRenderer = struct {
                         self.pixels[idx] = blendOver(self.pixels[idx], src);
                     },
                 }
+            }
+        }
+    }
+
+    /// Unscaled glyph from the coverage atlas: the common case, with the
+    /// clipping done once per quad instead of per pixel.
+    fn drawCoverage(self: *SoftwareRenderer, rgb: u32, atlas: *const Atlas, x0: i64, y0: i64, w: i64, h: i64, tu0: i64, tv0: i64, clip_y0: u32, clip_y1: u32) void {
+        const ylo = @max(@max(y0, @as(i64, clip_y0)), y0 - tv0);
+        const yhi = @min(@min(y0 + h, @as(i64, @min(clip_y1, self.height))), y0 + @as(i64, atlas.size) - tv0);
+        const xlo = @max(@max(x0, 0), x0 - tu0);
+        const xhi = @min(@min(x0 + w, @as(i64, self.width)), x0 + @as(i64, atlas.size) - tu0);
+        if (ylo >= yhi or xlo >= xhi) return;
+        const r: u32 = (rgb >> 16) & 0xFF;
+        const g: u32 = (rgb >> 8) & 0xFF;
+        const b: u32 = rgb & 0xFF;
+        const solid = 0xFF000000 | (rgb & 0xFFFFFF);
+        const n: usize = @intCast(xhi - xlo);
+        var py = ylo;
+        while (py < yhi) : (py += 1) {
+            const dst = self.pixels[@as(usize, @intCast(py)) * self.width + @as(usize, @intCast(xlo)) ..][0..n];
+            const src = atlas.pixels[@as(usize, @intCast(tv0 + py - y0)) * atlas.size + @as(usize, @intCast(tu0 + xlo - x0)) ..][0..n];
+            for (dst, src) |*d, a8| {
+                const a: u32 = a8;
+                if (a == 0) continue;
+                d.* = if (a == 255) solid else blendOver(d.*, .{ r * a / 255, g * a / 255, b * a / 255, a });
             }
         }
     }
