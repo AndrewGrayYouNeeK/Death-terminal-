@@ -472,11 +472,32 @@ pub const Atlas = struct {
             self.dirty_len += 1;
             return;
         }
-        // Full: fold everything into one rect.
-        var u = r;
-        for (self.dirty[0..self.dirty_len]) |d| u = unite(u, d);
-        self.dirty[0] = u;
-        self.dirty_len = 1;
+        // Full: merge the two rects (the new one included) whose union adds
+        // the least area, so scattered LRU slots don't fold into one
+        // atlas-sized upload.
+        var all: [max_dirty + 1]Rect = undefined;
+        @memcpy(all[0..max_dirty], self.dirty[0..max_dirty]);
+        all[max_dirty] = r;
+        var best_i: usize = 0;
+        var best_j: usize = 1;
+        var best_cost: u64 = std.math.maxInt(u64);
+        for (all, 0..) |a, i| {
+            for (all[i + 1 ..], i + 1..) |b, j| {
+                const cost = area(unite(a, b)) - @min(area(unite(a, b)), area(a) + area(b));
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_i = i;
+                    best_j = j;
+                }
+            }
+        }
+        all[best_i] = unite(all[best_i], all[best_j]);
+        all[best_j] = all[max_dirty];
+        @memcpy(self.dirty[0..max_dirty], all[0..max_dirty]);
+    }
+
+    fn area(r: Rect) u64 {
+        return @as(u64, r.w) * r.h;
     }
 
     fn unite(a: Rect, b: Rect) Rect {
@@ -661,7 +682,7 @@ test "orphaned slots are reused first" {
     try testing.expectEqual(@as(usize, 0), a.evicted.items.len);
 }
 
-test "dirty rects merge when touching and fold when the list is full" {
+test "dirty rects merge when touching, nearest pairs merge when the list is full" {
     var a = try Atlas.init(testing.allocator, .gray, 256, 256);
     defer a.deinit();
     a.writeAlpha(.{ .x = 2, .y = 2, .w = 2, .h = 2 }, &([_]u8{1} ** 4));
@@ -673,7 +694,19 @@ test "dirty rects merge when touching and fold when the list is full" {
     try testing.expectEqual(@as(usize, 0), a.takeDirty().len);
     var i: u32 = 0;
     while (i < Atlas.max_dirty + 5) : (i += 1) a.writeAlpha(.{ .x = i * 4, .y = i * 4, .w = 1, .h = 1 }, &[_]u8{1});
-    try testing.expect(a.takeDirty().len <= Atlas.max_dirty);
+    const folded = a.takeDirty();
+    try testing.expect(folded.len <= Atlas.max_dirty);
+    // Nearest rects merge: no atlas-sized bounding box.
+    var total: u64 = 0;
+    for (folded) |r| total += @as(u64, r.w) * r.h;
+    try testing.expect(total < 400);
+    // Every written texel is still covered.
+    i = 0;
+    while (i < Atlas.max_dirty + 5) : (i += 1) {
+        var hit = false;
+        for (folded) |r| hit = hit or (i * 4 >= r.x and i * 4 < r.x + r.w and i * 4 >= r.y and i * 4 < r.y + r.h);
+        try testing.expect(hit);
+    }
 }
 
 test "rgba atlas stores four bytes per texel" {

@@ -147,6 +147,10 @@ fn zoom(alloc: std.mem.Allocator, out: anytype) !void {
     defer fr.deinit();
     const view = frame_mod.View{ .cursor_visible = false };
     try fr.build(&f, grid, rows, cols, 0, 0, view);
+    var gen = [2]u32{ 0, 0 };
+    _ = uploadBytes(&f, &gen);
+    var step_up: usize = 0;
+    var settle_up: usize = 0;
     var sum: u64 = 0;
     var worst: u64 = 0;
     var settle_sum: u64 = 0;
@@ -160,6 +164,7 @@ fn zoom(alloc: std.mem.Allocator, out: anytype) !void {
             const t = timer.read();
             sum += t;
             worst = @max(worst, t);
+            step_up += uploadBytes(&f, &gen);
         }
         if (@hasDecl(Fonts, "settleZoom")) {
             timer.reset();
@@ -167,11 +172,16 @@ fn zoom(alloc: std.mem.Allocator, out: anytype) !void {
             try fr.build(&f, grid, rows, cols, 0, 0, view);
             settle_sum += timer.read();
             settles += 1;
+            settle_up += uploadBytes(&f, &gen);
         }
     }
     try out.print("\n| zoom: 16 rapid steps (zoom + next frame) | |\n|---|---:|\n", .{});
     try out.print("| per step avg / worst | {d:.2} / {d:.2} ms |\n", .{ ms(sum / 16), ms(worst) });
-    if (settles > 0) try out.print("| settle (120 ms after the last step: re-size faces, re-rasterize visible glyphs) | {d:.2} ms |\n", .{ms(settle_sum / settles)});
+    try out.print("| atlas upload per step avg | {d:.1} KiB |\n", .{@as(f64, @floatFromInt(step_up / 16)) / 1024});
+    if (settles > 0) {
+        try out.print("| settle (120 ms after the last step: re-size faces, re-rasterize visible glyphs) | {d:.2} ms |\n", .{ms(settle_sum / settles)});
+        try out.print("| atlas upload per settle | {d:.1} KiB |\n", .{@as(f64, @floatFromInt(settle_up / settles)) / 1024});
+    }
 }
 
 fn fallback(alloc: std.mem.Allocator, out: anytype) !void {
