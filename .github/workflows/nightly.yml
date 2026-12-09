@@ -3,8 +3,8 @@
 # them from raw.githubusercontent.com (plain git blobs, not Git LFS):
 # https://raw.githubusercontent.com/AndrewGrayYouNeeK/Death-terminal-/nightly/macos/<arch>/deathterminal
 # The branch is one commit, replaced on every push to main, so history does
-# not grow. Icon pngs are copied onto the same commit so DT_REF=nightly can
-# fetch them too.
+# not grow. Icon pngs and packaging/macos/deathterminal.icns are committed
+# onto the same branch so DT_REF=nightly can fetch them too.
 name: Nightly macOS binaries
 
 on:
@@ -62,14 +62,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          mkdir -p nightly-src/macos nightly-src/packaging/icons
+          mkdir -p nightly-src/macos nightly-src/packaging/icons nightly-src/packaging/macos
           cp -a artifacts/macos-aarch64/. nightly-src/macos/aarch64/
           cp -a artifacts/macos-x86_64/. nightly-src/macos/x86_64/
           cp -a packaging/icons/png nightly-src/packaging/icons/png
+          cp -a packaging/macos/deathterminal.icns nightly-src/packaging/macos/deathterminal.icns
+          # MoltenVK (universal arm64 + x86_64) so install.sh can put
+          # libMoltenVK.dylib in the app's Contents/Frameworks. Without it the
+          # app silently falls back to software rendering. The script checks
+          # the pinned sha256 and rewrites the ICD library_path.
+          mvk=$(bash packaging/macos/fetch-moltenvk.sh "$RUNNER_TEMP/MoltenVK")
+          mkdir -p nightly-src/macos/moltenvk
+          cp "$mvk/libMoltenVK.dylib" nightly-src/macos/moltenvk/libMoltenVK.dylib
+          cp "$mvk/MoltenVK_icd.json" nightly-src/macos/moltenvk/MoltenVK_icd.json
+          (cd nightly-src/macos/moltenvk && sha256sum libMoltenVK.dylib | awk '{ print $1 }' > libMoltenVK.dylib.sha256)
           cd nightly-src
           git init -b nightly
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
-          git add macos
+          # packaging/ holds the icon pngs and the .icns that install.sh
+          # downloads from this branch (DT_REF=nightly).
+          git add macos packaging
+          git ls-files
           git commit -m "Nightly macOS binaries from ${GITHUB_SHA}"
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:nightly

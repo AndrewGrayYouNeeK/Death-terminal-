@@ -770,7 +770,9 @@ test "chord formatting and action titles" {
     try std.testing.expectEqualStrings("F12", formatMacChord(&b, 0xffc9, .{}));
     const d = Bindings.defaults();
     try std.testing.expectEqualStrings("Ctrl+Shift+P", chordFor(&d, .command_palette, &b).?);
-    try std.testing.expectEqualStrings("Ctrl+Shift+H", chordLabel(&d, .share_pane, &b).?);
+    // On-screen hints name the key that reaches the app: Cmd on macOS.
+    const share_chord = if (comptime builtin.os.tag == .macos) "Cmd+Shift+H" else "Ctrl+Shift+H";
+    try std.testing.expectEqualStrings(share_chord, chordLabel(&d, .share_pane, &b).?);
     try std.testing.expectEqualStrings("Share: share this pane", Action.share_pane.title().?);
     try std.testing.expectEqualStrings("What's new", Action.whats_new.title().?);
     try std.testing.expectEqual(Action.whats_new, Action.parse("whats_new").?);

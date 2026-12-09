@@ -792,15 +792,27 @@ pub const Guest = struct {
     }
 };
 
+/// Tick both sides until the handshake is open and both send buffers are
+/// empty, then keep ticking for a few more rounds. An empty send buffer only
+/// means the bytes reached the kernel; the peer still has to read and decrypt
+/// them on its next tick. Returning at the first empty buffer made the caller's
+/// checks (guest.dirty, host.input) race the peer on slower or differently
+/// scheduled sockets. This is a likely cause of the macOS-only failures in
+/// the two share.session tests below; it is not confirmed on a Mac yet.
 fn pumpBoth(host: *Host, guest: *Guest) !void {
+    const extra_rounds: usize = 4;
+    var settled: usize = 0;
     var i: usize = 0;
-    while (i < 40) : (i += 1) {
+    while (i < 40 + extra_rounds) : (i += 1) {
         try host.tick();
         try guest.tick();
         if (host.phase == .open and guest.phase == .open and host.link != null and guest.link != null) {
             const h = host.link.?;
             const g = guest.link.?;
-            if (h.out_at >= h.out.items.len and g.out_at >= g.out.items.len) return;
+            if (h.out_at >= h.out.items.len and g.out_at >= g.out.items.len) {
+                settled += 1;
+                if (settled > extra_rounds) return;
+            }
         }
         std.time.sleep(5 * std.time.ns_per_ms);
     }

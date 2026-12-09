@@ -322,13 +322,54 @@ pick_file() {
   return 1
 }
 
+# MoltenVK published on the same git ref as the prebuilt binary
+# (macos/moltenvk/ on the nightly branch). Returns 1 when it is not there or
+# the checksum does not match, and the caller falls back to the Khronos tarball.
+fetch_published_moltenvk() {
+  base="$(prebuilt_root)/macos/moltenvk"
+  dl="$PREFIX/downloads/nightly-moltenvk"
+  mkdir -p "$dl"
+  say "Looking for MoltenVK on ${DT_REF} at $base"
+  if ! curl_to "$base/libMoltenVK.dylib.sha256" "$dl/libMoltenVK.dylib.sha256"; then
+    say "No MoltenVK published on ${DT_REF}"
+    return 1
+  fi
+  expected=$(awk 'NR==1 { print $1 }' "$dl/libMoltenVK.dylib.sha256")
+  if [ -z "$expected" ] || ! curl_to "$base/libMoltenVK.dylib" "$dl/libMoltenVK.dylib"; then
+    say "MoltenVK download from ${DT_REF} failed"
+    return 1
+  fi
+  if ! sha_matches "$dl/libMoltenVK.dylib" "$expected"; then
+    say "MoltenVK from ${DT_REF} did not match its checksum; ignoring it"
+    return 1
+  fi
+  if ! curl_to "$base/MoltenVK_icd.json" "$dl/MoltenVK_icd.json"; then
+    say "MoltenVK_icd.json is not published on ${DT_REF}"
+    return 1
+  fi
+  say "Verified MoltenVK from ${DT_REF}"
+  return 0
+}
+
 install_moltenvk() {
-  say "Downloading MoltenVK ${MOLTENVK_VERSION} so libMoltenVK.dylib sits beside the binary"
+  say "Getting MoltenVK ${MOLTENVK_VERSION} so the app uses the GPU instead of software rendering"
   mkdir -p "$PREFIX/downloads" "$PREFIX/moltenvk"
+  if fetch_published_moltenvk; then
+    install_file "$PREFIX/downloads/nightly-moltenvk/libMoltenVK.dylib" "$BIN_DIR/libMoltenVK.dylib" 755
+    icd_out="$BIN_DIR/MoltenVK_icd.json"
+    sed 's/"library_path"[[:space:]]*:[[:space:]]*"[^"]*"/"library_path": ".\/libMoltenVK.dylib"/' "$PREFIX/downloads/nightly-moltenvk/MoltenVK_icd.json" > "$icd_out.partial" || die "could not rewrite MoltenVK_icd.json"
+    mv -f "$icd_out.partial" "$icd_out"
+    record_installed "$icd_out"
+    say "Installed $icd_out"
+    return 0
+  fi
   tarfile="$PREFIX/downloads/MoltenVK-${MOLTENVK_VERSION}-macos.tar"
   if [ ! -f "$tarfile" ] || ! sha_matches "$tarfile" "$MOLTENVK_SHA256"; then
-    download "$MOLTENVK_URL" "$tarfile"
-    verify_sha256 "$tarfile" "$MOLTENVK_SHA256"
+    if ! curl_to "$MOLTENVK_URL" "$tarfile" || ! sha_matches "$tarfile" "$MOLTENVK_SHA256"; then
+      rm -f "$tarfile"
+      say "Could not download the MoltenVK tarball from Khronos"
+      return 1
+    fi
   else
     say "Using cached $tarfile"
   fi
@@ -337,11 +378,16 @@ install_moltenvk() {
   if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$MOLTENVK_SHA256" ]; then
     rm -rf "$srcdir"
     mkdir -p "$srcdir"
-    tar -xf "$tarfile" -C "$srcdir" || die "could not extract MoltenVK"
+    if ! tar -xf "$tarfile" -C "$srcdir"; then
+      say "Could not extract the MoltenVK tarball"
+      return 1
+    fi
     printf '%s\n' "$MOLTENVK_SHA256" > "$stamp"
   fi
-  dylib=$(pick_file "$srcdir" "libMoltenVK.dylib") || die "MoltenVK archive is missing libMoltenVK.dylib"
-  icd=$(pick_file "$srcdir" "MoltenVK_icd.json") || die "MoltenVK archive is missing MoltenVK_icd.json"
+  if ! dylib=$(pick_file "$srcdir" "libMoltenVK.dylib") || ! icd=$(pick_file "$srcdir" "MoltenVK_icd.json"); then
+    say "The MoltenVK tarball is missing libMoltenVK.dylib or MoltenVK_icd.json"
+    return 1
+  fi
   install_file "$dylib" "$BIN_DIR/libMoltenVK.dylib" 755
   icd_out="$BIN_DIR/MoltenVK_icd.json"
   sed 's/"library_path"[[:space:]]*:[[:space:]]*"[^"]*"/"library_path": ".\/libMoltenVK.dylib"/' "$icd" > "$icd_out.partial" || die "could not rewrite MoltenVK_icd.json"
@@ -382,12 +428,56 @@ prebuilt_root() {
   printf '%s\n' "https://raw.githubusercontent.com/${REPO}/${DT_REF}"
 }
 
+# Base URLs to try, one per line, for a packaging file such as
+# "icons/png/deathterminal-16.png" or "macos/deathterminal.icns".
+# DT_REF comes first so a branch under test can ship new icons. The rolling
+# nightly branch only carries the icons once the nightly workflow has
+# published them, and main always has them, so main is the fallback.
+# DEATHTERMINAL_ASSET_BASE replaces both (used by tests).
+asset_bases() {
+  if [ -n "${DEATHTERMINAL_ASSET_BASE:-}" ]; then
+    printf '%s\n' "$DEATHTERMINAL_ASSET_BASE"
+    return 0
+  fi
+  printf '%s\n' "https://raw.githubusercontent.com/${REPO}/${DT_REF}/packaging"
+  if [ "$DT_REF" != "main" ]; then
+    printf '%s\n' "https://raw.githubusercontent.com/${REPO}/main/packaging"
+  fi
+}
+
 icon_root() {
   if [ -n "${DEATHTERMINAL_ICON_BASE:-}" ]; then
     printf '%s\n' "$DEATHTERMINAL_ICON_BASE"
     return 0
   fi
-  printf '%s\n' "https://raw.githubusercontent.com/${REPO}/${DT_REF}/packaging/icons/png"
+  while IFS= read -r b; do
+    printf '%s/icons/png\n' "$b"
+  done <<DT_BASES
+$(asset_bases)
+DT_BASES
+}
+
+# Download rel from the first base that has it. Bases are newline-separated.
+# Returns 1, without stopping the install, when no base has it.
+fetch_asset() {
+  rel=$1
+  dest=$2
+  while IFS= read -r base; do
+    [ -n "$base" ] || continue
+    say "Downloading $base/$rel"
+    if curl_to "$base/$rel" "$dest"; then
+      return 0
+    fi
+  done <<DT_BASES
+$3
+DT_BASES
+  return 1
+}
+
+# True when the file starts with the PNG signature.
+is_png() {
+  sig=$(dd if="$1" bs=1 count=8 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  [ "$sig" = "89504e470d0a1a0a" ]
 }
 
 # Fetch the prebuilt macOS binary. Returns 1 when it is missing or the
@@ -426,24 +516,33 @@ macos_copy_icons() {
   iconset=$2
   stage=$(dirname "$iconset")
   mkdir -p "$iconset" "$resources" "$stage"
+  icons_missing=0
   for s in 16 32 64 128 256 512; do
     name="deathterminal-$s.png"
     if [ -n "${DEATHTERMINAL_ICON_DIR:-}" ]; then
       cp "$DEATHTERMINAL_ICON_DIR/$name" "$stage/$name" || die "missing icon $name"
-    else
-      download "$(icon_root)/$name" "$stage/$name"
+    elif ! fetch_asset "$name" "$stage/$name" "$(icon_root)"; then
+      icons_missing=1
+      say "Icon $name is not available; continuing without the icon pngs"
+      continue
+    elif ! is_png "$stage/$name"; then
+      icons_missing=1
+      say "Icon $name is not a PNG; continuing without the icon pngs"
+      continue
     fi
     cp "$stage/$name" "$resources/$name"
   done
-  cp "$stage/deathterminal-16.png" "$iconset/icon_16x16.png"
-  cp "$stage/deathterminal-32.png" "$iconset/icon_16x16@2x.png"
-  cp "$stage/deathterminal-32.png" "$iconset/icon_32x32.png"
-  cp "$stage/deathterminal-64.png" "$iconset/icon_32x32@2x.png"
-  cp "$stage/deathterminal-128.png" "$iconset/icon_128x128.png"
-  cp "$stage/deathterminal-256.png" "$iconset/icon_128x128@2x.png"
-  cp "$stage/deathterminal-256.png" "$iconset/icon_256x256.png"
-  cp "$stage/deathterminal-512.png" "$iconset/icon_256x256@2x.png"
-  cp "$stage/deathterminal-512.png" "$iconset/icon_512x512.png"
+  if [ "$icons_missing" -eq 0 ]; then
+    cp "$stage/deathterminal-16.png" "$iconset/icon_16x16.png"
+    cp "$stage/deathterminal-32.png" "$iconset/icon_16x16@2x.png"
+    cp "$stage/deathterminal-32.png" "$iconset/icon_32x32.png"
+    cp "$stage/deathterminal-64.png" "$iconset/icon_32x32@2x.png"
+    cp "$stage/deathterminal-128.png" "$iconset/icon_128x128.png"
+    cp "$stage/deathterminal-256.png" "$iconset/icon_128x128@2x.png"
+    cp "$stage/deathterminal-256.png" "$iconset/icon_256x256.png"
+    cp "$stage/deathterminal-512.png" "$iconset/icon_256x256@2x.png"
+    cp "$stage/deathterminal-512.png" "$iconset/icon_512x512.png"
+  fi
   install_bundle_icns "$resources"
 }
 
@@ -464,11 +563,26 @@ install_bundle_icns() {
     if [ -n "$dir" ] && [ -f "$dir/packaging/macos/deathterminal.icns" ]; then
       cp "$dir/packaging/macos/deathterminal.icns" "$dest" || die "cannot copy the repo icns"
     else
-      download "https://raw.githubusercontent.com/${REPO}/${DT_REF}/packaging/macos/deathterminal.icns" "$dest"
+      icns_bases=
+      while IFS= read -r b; do
+        icns_bases="${icns_bases}${b}/macos
+"
+      done <<DT_BASES
+$(asset_bases)
+DT_BASES
+      if ! fetch_asset "deathterminal.icns" "$dest" "$icns_bases"; then
+        rm -f "$dest"
+        say "App icon deathterminal.icns is not available; continuing without it (macOS shows a generic icon)"
+        return 0
+      fi
     fi
   fi
   sig=$(dd if="$dest" bs=1 count=4 2>/dev/null || true)
-  [ "$sig" = "icns" ] || die "$dest is missing or is not an icns file"
+  if [ "$sig" != "icns" ]; then
+    rm -f "$dest"
+    say "$dest is not an icns file; removed it and continuing (macOS shows a generic icon)"
+    return 0
+  fi
   say "Installed $dest"
 }
 
@@ -515,7 +629,9 @@ PLIST
 }
 
 macos_place_moltenvk() {
-  install_moltenvk
+  # A missing MoltenVK must not abort the install: the app still runs with
+  # the software renderer. Say so loudly instead.
+  install_moltenvk || say "MoltenVK could not be installed"
   fw="$APP_PATH/Contents/Frameworks"
   mac="$APP_PATH/Contents/MacOS"
   mkdir -p "$fw"
@@ -527,6 +643,12 @@ macos_place_moltenvk() {
       record_installed "$mac/$name"
     fi
   done
+  if [ -f "$fw/libMoltenVK.dylib" ]; then
+    say "MoltenVK is in $fw"
+  else
+    printf 'warning: %s has no libMoltenVK.dylib, so the app will use software rendering.\n' "$fw" >&2
+    printf 'warning: run this installer again when you are online to add it.\n' >&2
+  fi
 }
 
 macos_sign_bundle() {
