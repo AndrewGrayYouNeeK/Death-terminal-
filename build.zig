@@ -70,8 +70,8 @@ fn addFontLibs(b: *std.Build, step: *std.Build.Step.Compile, target: std.Build.R
         "-DPNG_POWERPC_VSX_OPT=0",
     };
     const png_srcs = [_][]const u8{
-        "png.c",     "pngerror.c", "pngget.c",   "pngmem.c",   "pngpread.c", "pngread.c",
-        "pngrio.c",  "pngrtran.c", "pngrutil.c", "pngset.c",   "pngtrans.c", "pngwio.c",
+        "png.c",      "pngerror.c", "pngget.c",   "pngmem.c", "pngpread.c", "pngread.c",
+        "pngrio.c",   "pngrtran.c", "pngrutil.c", "pngset.c", "pngtrans.c", "pngwio.c",
         "pngwrite.c", "pngwtran.c", "pngwutil.c",
     };
     step.addIncludePath(png.path(""));
@@ -159,14 +159,14 @@ fn llamaLibrary(b: *std.Build, target: std.Build.ResolvedTarget) Llama {
     core.addCSourceFiles(.{ .root = b.path(v ++ "ggml/src"), .files = &.{ "ggml.c", "ggml-alloc.c", "ggml-quants.c" }, .flags = cflags });
     core.addCSourceFiles(.{ .root = b.path(v ++ "ggml/src"), .files = &.{ "ggml.cpp", "ggml-backend.cpp", "ggml-backend-meta.cpp", "ggml-opt.cpp", "ggml-threading.cpp", "gguf.cpp", "ggml-backend-reg.cpp", "ggml-backend-dl.cpp" }, .flags = cxxflags });
     core.addCSourceFiles(.{ .root = b.path(v ++ "src"), .files = &.{
-        "llama.cpp",                "llama-adapter.cpp",           "llama-arch.cpp",          "llama-batch.cpp",
-        "llama-chat.cpp",           "llama-context.cpp",           "llama-cparams.cpp",       "llama-grammar.cpp",
-        "llama-graph.cpp",          "llama-hparams.cpp",           "llama-impl.cpp",          "llama-io.cpp",
-        "llama-kv-cache.cpp",       "llama-kv-cache-iswa.cpp",     "llama-kv-cache-dsa.cpp",  "llama-kv-cache-dsa-iswa.cpp",
-        "llama-kv-cache-msa.cpp",   "llama-kv-cache-dsv4.cpp",     "llama-memory.cpp",        "llama-moe-cache.cpp",
-        "llama-memory-hybrid.cpp",  "llama-memory-hybrid-iswa.cpp", "llama-memory-hybrid-idx.cpp", "llama-memory-recurrent.cpp",
-        "llama-mmap.cpp",           "llama-model-loader.cpp",      "llama-model-saver.cpp",   "llama-model.cpp",
-        "llama-quant.cpp",          "llama-sampler.cpp",           "llama-vocab.cpp",         "unicode-data.cpp",
+        "llama.cpp",               "llama-adapter.cpp",            "llama-arch.cpp",              "llama-batch.cpp",
+        "llama-chat.cpp",          "llama-context.cpp",            "llama-cparams.cpp",           "llama-grammar.cpp",
+        "llama-graph.cpp",         "llama-hparams.cpp",            "llama-impl.cpp",              "llama-io.cpp",
+        "llama-kv-cache.cpp",      "llama-kv-cache-iswa.cpp",      "llama-kv-cache-dsa.cpp",      "llama-kv-cache-dsa-iswa.cpp",
+        "llama-kv-cache-msa.cpp",  "llama-kv-cache-dsv4.cpp",      "llama-memory.cpp",            "llama-moe-cache.cpp",
+        "llama-memory-hybrid.cpp", "llama-memory-hybrid-iswa.cpp", "llama-memory-hybrid-idx.cpp", "llama-memory-recurrent.cpp",
+        "llama-mmap.cpp",          "llama-model-loader.cpp",       "llama-model-saver.cpp",       "llama-model.cpp",
+        "llama-quant.cpp",         "llama-sampler.cpp",            "llama-vocab.cpp",             "unicode-data.cpp",
         "unicode.cpp",
     }, .flags = cxxflags });
     // Every model architecture (llama-model.cpp refers to all of them).
@@ -189,9 +189,9 @@ fn llamaLibrary(b: *std.Build, target: std.Build.ResolvedTarget) Llama {
     cpu.addCSourceFiles(.{ .root = b.path(cpu_root), .files = &.{ "ggml-cpu.c", "quants.c" }, .flags = cflags });
     cpu.addCSourceFile(.{ .file = b.path(b.fmt("{s}arch/{s}/quants.c", .{ cpu_root, arch_dir })), .flags = cflags });
     cpu.addCSourceFiles(.{ .root = b.path(cpu_root), .files = &.{
-        "ggml-cpu.cpp", "repack.cpp",       "hbm.cpp",            "traits.cpp",
-        "amx/amx.cpp",  "amx/mmq.cpp",      "tiled/tiled.cpp",    "tiled/tiled-kernel.cpp",
-        "binary-ops.cpp", "unary-ops.cpp",  "vec.cpp",            "ops.cpp",
+        "ggml-cpu.cpp",        "repack.cpp",    "hbm.cpp",         "traits.cpp",
+        "amx/amx.cpp",         "amx/mmq.cpp",   "tiled/tiled.cpp", "tiled/tiled-kernel.cpp",
+        "binary-ops.cpp",      "unary-ops.cpp", "vec.cpp",         "ops.cpp",
         "llamafile/sgemm.cpp",
     }, .flags = cxxflags });
     cpu.addCSourceFile(.{ .file = b.path(b.fmt("{s}arch/{s}/repack.cpp", .{ cpu_root, arch_dir })), .flags = cxxflags });
