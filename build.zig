@@ -493,6 +493,16 @@ fn addRelease(b: *std.Build, target: std.Build.ResolvedTarget, version: []const 
         }
     }
 
+    // The built-in AI model (packaging/fetch-ai-model.sh). The app looks
+    // for it next to the binary: share/death-terminal/models (Linux, macOS
+    // .app Resources/share, AppImage, .deb/.rpm) or models\ (Windows).
+    if (b.option([]const u8, "ai-model-dir", "With release: folder holding the built-in AI model (.gguf) and its license, bundled into the packages")) |dir| {
+        const models = if (t.os.tag == .windows) b.fmt("{s}/models", .{stage}) else b.fmt("{s}/share/death-terminal/models", .{stage});
+        for ([_][]const u8{ "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "LICENSE-qwen2.5-coder.txt" }) |f| {
+            files.append(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ dir, f }) }, .{ .custom = models }, f).step) catch @panic("OOM");
+        }
+    }
+
     const archive = b.addSystemCommand(&.{ "python3", "packaging/archive.py" });
     archive.addArg(b.getInstallPath(.prefix, "release"));
     archive.addArg(name);

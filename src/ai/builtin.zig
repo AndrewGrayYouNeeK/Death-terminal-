@@ -65,7 +65,7 @@ pub fn userModelPath(a: std.mem.Allocator) ![]u8 {
 /// Folders, relative to the executable's folder, that packages put the
 /// model in: the macOS bundle's Resources, a "models" folder beside the
 /// exe (Windows installer, tarballs), and share/ (AppImage, .deb, .rpm).
-const bundled_rel = [_][]const u8{ "../Resources/models", "models", "../share/death-terminal/models" };
+const bundled_rel = [_][]const u8{ "../Resources/share/death-terminal/models", "../Resources/models", "models", "../share/death-terminal/models" };
 
 fn isFile(path: []const u8) bool {
     const f = std.fs.cwd().openFile(path, .{}) catch return false;
