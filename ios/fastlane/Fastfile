@@ -1,0 +1,78 @@
+# frozen_string_literal: true
+# TestFlight lane for the iPhone app. Run from ios/ after `xcodegen generate`.
+# CI: .github/workflows/ios-testflight.yml (manual dispatch only).
+# Signing is Xcode automatic signing driven by an App Store Connect API key
+# (-allowProvisioningUpdates), so no .p12 or provisioning profile is stored.
+default_platform(:ios)
+
+BUNDLE_ID = "com.github.andrewgrayyouneek.deathterminal.ios"
+IOS_DIR = File.expand_path("..", __dir__)
+XCODEPROJ = File.join(IOS_DIR, "DeathTerminal.xcodeproj")
+IPA_DIR = File.join(IOS_DIR, "build", "ipa")
+
+platform :ios do
+  def asc_secrets_present?
+    %w[APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_API_KEY_P8 APPLE_TEAM_ID]
+      .none? { |k| ENV[k].to_s.empty? }
+  end
+
+  def p8_text
+    ENV.fetch("APP_STORE_CONNECT_API_KEY_P8").gsub("\\n", "\n")
+  end
+
+  desc "Build a signed App Store IPA and upload it to TestFlight (needs the ASC secrets)"
+  lane :beta do
+    unless asc_secrets_present?
+      UI.important("App Store Connect secrets are not set; nothing to do.")
+      next
+    end
+
+    setup_ci if ENV["CI"]
+
+    api_key = app_store_connect_api_key(
+      key_id: ENV.fetch("APP_STORE_CONNECT_API_KEY_ID"),
+      issuer_id: ENV.fetch("APP_STORE_CONNECT_ISSUER_ID"),
+      key_content: p8_text,
+      is_key_content_base64: false,
+      duration: 1200
+    )
+
+    key_path = File.join(IOS_DIR, "build", "AuthKey.p8")
+    FileUtils.mkdir_p(File.dirname(key_path))
+    File.write(key_path, p8_text)
+
+    latest = latest_testflight_build_number(
+      api_key: api_key, app_identifier: BUNDLE_ID, initial_build_number: 0
+    )
+    build_number = latest.to_i + 1
+    UI.message("Building CFBundleVersion #{build_number} (latest on TestFlight: #{latest})")
+
+    team_id = ENV.fetch("APPLE_TEAM_ID")
+    build_app(
+      project: XCODEPROJ,
+      scheme: "DeathTerminal",
+      configuration: "Release",
+      export_method: "app-store",
+      output_directory: IPA_DIR,
+      output_name: "DeathTerminal.ipa",
+      clean: true,
+      xcargs: [
+        "DEVELOPMENT_TEAM=#{team_id}",
+        "CODE_SIGN_STYLE=Automatic",
+        "CURRENT_PROJECT_VERSION=#{build_number}",
+        "-allowProvisioningUpdates",
+        "-authenticationKeyPath #{key_path}",
+        "-authenticationKeyID #{ENV.fetch('APP_STORE_CONNECT_API_KEY_ID')}",
+        "-authenticationKeyIssuerID #{ENV.fetch('APP_STORE_CONNECT_ISSUER_ID')}"
+      ].join(" "),
+      export_options: { method: "app-store", teamID: team_id, signingStyle: "automatic" }
+    )
+
+    upload_to_testflight(
+      api_key: api_key,
+      ipa: File.join(IPA_DIR, "DeathTerminal.ipa"),
+      skip_waiting_for_build_processing: true,
+      distribute_external: false
+    )
+  end
+end

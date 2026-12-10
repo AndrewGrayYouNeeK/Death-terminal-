@@ -6,10 +6,9 @@ these files, and do not submit a manifest while it still contains a
 `__VERSION__`, `__SHA256_…__`, or `__URL_…__` placeholder. Those
 placeholders are not download URLs.
 
-The older skeletons at `packaging/macos/deathterminal-cask.rb`,
-`packaging/macos/deathterminal.rb`, and `packaging/windows/winget/` still
-name `v0.1.0` release assets. Do not submit those. Use the files this
-document lists.
+The old from-source formula skeleton at `packaging/macos/deathterminal.rb` is not
+submitted anywhere. Use the files this document lists. The whole flow,
+including what happens on a tag, is in [STORES.md](STORES.md).
 
 ## Release time
 
@@ -44,8 +43,10 @@ links. Submit only once that release is actually downloadable.
 `brew audit --online`, a winget validation that fetches the installer, and
 `flatpak-builder` (it downloads the archive) cannot pass before then.
 
-`checkver` / Homebrew `livecheck` are intentionally absent. Add them after
-the first release exists.
+The cask has a `livecheck` (GitHub latest release). Scoop `checkver` is left
+out on purpose: its autoupdate URL would put a release download URL in the
+template, which `update-manifests_test.sh` forbids; `distribute.yml` rewrites the
+bucket manifest on every published release instead.
 
 ### Where each file goes
 

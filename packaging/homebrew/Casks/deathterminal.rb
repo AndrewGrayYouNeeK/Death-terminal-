@@ -14,8 +14,13 @@ cask "deathterminal" do
   desc "Brutalist GPU terminal emulator with AI suggestions, SSH and Lua plugins"
   homepage "https://github.com/AndrewGrayYouNeeK/Death-terminal-"
 
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
   # Homebrew's current floor is macOS 11 (Big Sur), same as LSMinimumSystemVersion.
-  depends_on :macos
+  depends_on macos: ">= :big_sur"
 
   # Dock icon is Contents/Resources/deathterminal.icns inside this app
   # (CFBundleIconFile = deathterminal). The cask does not build the bundle.
@@ -30,8 +35,8 @@ cask "deathterminal" do
   ]
 
   caveats <<~EOS
-    GPU rendering uses the MoltenVK dylib in Contents/Frameworks when the
-    release build set MOLTENVK_DIR. Without that dylib, install molten-vk
-    or the app stays on the software renderer.
+    The release app bundles MoltenVK (Contents/Frameworks) for GPU rendering.
+    If a build ever ships without it, install molten-vk or the app stays on
+    the software renderer.
   EOS
 end
