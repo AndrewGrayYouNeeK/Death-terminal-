@@ -44,8 +44,15 @@ jobs:
           echo "REL_VERSION=$ver" >> "$GITHUB_ENV"
       - name: Test
         run: zig build test
+      # The built-in AI model ships inside the packages (pinned SHA-256).
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ai-model
+          key: ai-model-qwen2.5-coder-0.5b-q4km-1d9614638d18
+      - name: Fetch built-in AI model
+        run: echo "AI_MODEL_DIR=$(bash packaging/fetch-ai-model.sh "$RUNNER_TEMP/ai-model")" >> "$GITHUB_ENV"
       - name: Release archive + AppImage/.deb/.rpm
-        run: zig build release -Dpackages=true -Dversion=${REL_VERSION}
+        run: zig build release -Dpackages=true -Dversion=${REL_VERSION} -Dai-model-dir="$AI_MODEL_DIR"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -87,8 +94,14 @@ jobs:
         run: |
           dir=$(bash packaging/macos/fetch-moltenvk.sh "$RUNNER_TEMP/MoltenVK")
           echo "MOLTENVK_DIR=$dir" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ai-model
+          key: ai-model-qwen2.5-coder-0.5b-q4km-1d9614638d18
+      - name: Fetch built-in AI model
+        run: echo "AI_MODEL_DIR=$(bash packaging/fetch-ai-model.sh "$RUNNER_TEMP/ai-model")" >> "$GITHUB_ENV"
       - name: Release archive and installer
-        run: zig build release -Dtarget=${{ matrix.target }} -Dpackages=true -Dversion=${REL_VERSION}
+        run: zig build release -Dtarget=${{ matrix.target }} -Dpackages=true -Dversion=${REL_VERSION} -Dai-model-dir="$AI_MODEL_DIR"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

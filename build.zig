@@ -70,8 +70,8 @@ fn addFontLibs(b: *std.Build, step: *std.Build.Step.Compile, target: std.Build.R
         "-DPNG_POWERPC_VSX_OPT=0",
     };
     const png_srcs = [_][]const u8{
-        "png.c",     "pngerror.c", "pngget.c",   "pngmem.c",   "pngpread.c", "pngread.c",
-        "pngrio.c",  "pngrtran.c", "pngrutil.c", "pngset.c",   "pngtrans.c", "pngwio.c",
+        "png.c",      "pngerror.c", "pngget.c",   "pngmem.c", "pngpread.c", "pngread.c",
+        "pngrio.c",   "pngrtran.c", "pngrutil.c", "pngset.c", "pngtrans.c", "pngwio.c",
         "pngwrite.c", "pngwtran.c", "pngwutil.c",
     };
     step.addIncludePath(png.path(""));
@@ -121,6 +121,112 @@ fn addLua(b: *std.Build, step: *std.Build.Step.Compile, target: std.Build.Resolv
         &.{ "-std=gnu99", "-fno-sanitize=undefined" };
     step.addIncludePath(b.path("vendor/lua-5.4.7/src"));
     step.addCSourceFiles(.{ .root = b.path("vendor/lua-5.4.7/src"), .files = &srcs, .flags = flags });
+}
+
+/// Vendored llama.cpp / ggml (vendor/llama.cpp, MIT, see its LICENSE and
+/// VENDOR.md): the built-in offline AI. CPU backend only. Always built
+/// ReleaseFast, since a Debug ggml is far too slow even for tests. On
+/// x86_64 the ggml-cpu kernels target x86-64-v3 (AVX2/FMA/F16C); the app
+/// checks CPUID before the first call and reports the built-in model as
+/// unavailable on older CPUs. On aarch64 NEON is part of the baseline.
+const Llama = struct { core: *std.Build.Step.Compile, cpu: *std.Build.Step.Compile };
+
+fn llamaLibrary(b: *std.Build, target: std.Build.ResolvedTarget) Llama {
+    const v = "vendor/llama.cpp/";
+    const os = target.result.os.tag;
+    var defs = std.ArrayList([]const u8).init(b.allocator);
+    defs.appendSlice(&.{ "-DNDEBUG", "-DGGML_USE_CPU", "-DGGML_USE_LLAMAFILE", "-DGGML_USE_CPU_REPACK", "-DGGML_SCHED_MAX_COPIES=4", "-fno-sanitize=undefined", "-Wno-everything" }) catch @panic("oom");
+    switch (os) {
+        .linux => defs.appendSlice(&.{ "-D_XOPEN_SOURCE=600", "-D_GNU_SOURCE" }) catch @panic("oom"),
+        .macos => defs.appendSlice(&.{ "-D_XOPEN_SOURCE=600", "-D_DARWIN_C_SOURCE" }) catch @panic("oom"),
+        .windows => defs.appendSlice(&.{ "-D_CRT_SECURE_NO_WARNINGS", "-D_WIN32_WINNT=0x0A00" }) catch @panic("oom"),
+        else => {},
+    }
+    const cflags = std.mem.concat(b.allocator, []const u8, &.{ defs.items, &.{"-std=gnu11"} }) catch @panic("oom");
+    const cxxflags = std.mem.concat(b.allocator, []const u8, &.{ defs.items, &.{"-std=c++17"} }) catch @panic("oom");
+
+    // Same CPU model for every build of a target (the native CPU's AVX-512
+    // set trips clang's evex512 checks): baseline for the core, v3 for kernels.
+    const core_target = if (target.result.cpu.arch == .x86_64) retarget(b, target, &std.Target.x86.cpu.x86_64) else target;
+    const cpu_target = if (target.result.cpu.arch == .x86_64) retarget(b, target, &std.Target.x86.cpu.x86_64_v3) else target;
+    const core = b.addStaticLibrary(.{ .name = "llama", .target = core_target, .optimize = .ReleaseFast });
+    const cpu = b.addStaticLibrary(.{ .name = "ggml-cpu", .target = cpu_target, .optimize = .ReleaseFast });
+    for ([_]*std.Build.Step.Compile{ core, cpu }) |lib| {
+        lib.linkLibC();
+        lib.linkLibCpp();
+        for ([_][]const u8{ "include", "ggml/include", "ggml/src", "ggml/src/ggml-cpu", "src" }) |dir| lib.addIncludePath(b.path(b.fmt("{s}{s}", .{ v, dir })));
+    }
+    core.addCSourceFiles(.{ .root = b.path(v ++ "ggml/src"), .files = &.{ "ggml.c", "ggml-alloc.c", "ggml-quants.c" }, .flags = cflags });
+    core.addCSourceFiles(.{ .root = b.path(v ++ "ggml/src"), .files = &.{ "ggml.cpp", "ggml-backend.cpp", "ggml-backend-meta.cpp", "ggml-opt.cpp", "ggml-threading.cpp", "gguf.cpp", "ggml-backend-reg.cpp", "ggml-backend-dl.cpp" }, .flags = cxxflags });
+    core.addCSourceFiles(.{ .root = b.path(v ++ "src"), .files = &.{
+        "llama.cpp",               "llama-adapter.cpp",            "llama-arch.cpp",              "llama-batch.cpp",
+        "llama-chat.cpp",          "llama-context.cpp",            "llama-cparams.cpp",           "llama-grammar.cpp",
+        "llama-graph.cpp",         "llama-hparams.cpp",            "llama-impl.cpp",              "llama-io.cpp",
+        "llama-kv-cache.cpp",      "llama-kv-cache-iswa.cpp",      "llama-kv-cache-dsa.cpp",      "llama-kv-cache-dsa-iswa.cpp",
+        "llama-kv-cache-msa.cpp",  "llama-kv-cache-dsv4.cpp",      "llama-memory.cpp",            "llama-moe-cache.cpp",
+        "llama-memory-hybrid.cpp", "llama-memory-hybrid-iswa.cpp", "llama-memory-hybrid-idx.cpp", "llama-memory-recurrent.cpp",
+        "llama-mmap.cpp",          "llama-model-loader.cpp",       "llama-model-saver.cpp",       "llama-model.cpp",
+        "llama-quant.cpp",         "llama-sampler.cpp",            "llama-vocab.cpp",             "unicode-data.cpp",
+        "unicode.cpp",
+    }, .flags = cxxflags });
+    // Every model architecture (llama-model.cpp refers to all of them).
+    var models = std.ArrayList([]const u8).init(b.allocator);
+    var dir = b.build_root.handle.openDir(v ++ "src/models", .{ .iterate = true }) catch @panic("vendor/llama.cpp/src/models missing");
+    defer dir.close();
+    var it = dir.iterate();
+    while (it.next() catch null) |e| {
+        if (e.kind == .file and std.mem.endsWith(u8, e.name, ".cpp")) models.append(b.dupe(e.name)) catch @panic("oom");
+    }
+    std.mem.sort([]const u8, models.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    core.addCSourceFiles(.{ .root = b.path(v ++ "src/models"), .files = models.items, .flags = cxxflags });
+
+    const arch_dir: []const u8 = if (target.result.cpu.arch.isAARCH64()) "arm" else "x86";
+    const cpu_root = v ++ "ggml/src/ggml-cpu/";
+    cpu.addCSourceFiles(.{ .root = b.path(cpu_root), .files = &.{ "ggml-cpu.c", "quants.c" }, .flags = cflags });
+    cpu.addCSourceFile(.{ .file = b.path(b.fmt("{s}arch/{s}/quants.c", .{ cpu_root, arch_dir })), .flags = cflags });
+    cpu.addCSourceFiles(.{ .root = b.path(cpu_root), .files = &.{
+        "ggml-cpu.cpp",        "repack.cpp",    "hbm.cpp",         "traits.cpp",
+        "amx/amx.cpp",         "amx/mmq.cpp",   "tiled/tiled.cpp", "tiled/tiled-kernel.cpp",
+        "binary-ops.cpp",      "unary-ops.cpp", "vec.cpp",         "ops.cpp",
+        "llamafile/sgemm.cpp",
+    }, .flags = cxxflags });
+    cpu.addCSourceFile(.{ .file = b.path(b.fmt("{s}arch/{s}/repack.cpp", .{ cpu_root, arch_dir })), .flags = cxxflags });
+    return .{ .core = core, .cpu = cpu };
+}
+
+var llama_cache: ?std.StringHashMap(Llama) = null;
+
+/// One llama build per target, shared by the app, tests and bench.
+fn llamaFor(b: *std.Build, target: std.Build.ResolvedTarget) Llama {
+    if (llama_cache == null) llama_cache = std.StringHashMap(Llama).init(b.allocator);
+    const key = b.fmt("{s}-{s}", .{ target.result.zigTriple(b.allocator) catch @panic("oom"), target.result.cpu.model.name });
+    if (llama_cache.?.get(key)) |l| return l;
+    const l = llamaLibrary(b, target);
+    llama_cache.?.put(key, l) catch @panic("oom");
+    return l;
+}
+
+fn retarget(b: *std.Build, target: std.Build.ResolvedTarget, model: *const std.Target.Cpu.Model) std.Build.ResolvedTarget {
+    return b.resolveTargetQuery(.{
+        .cpu_arch = target.result.cpu.arch,
+        .os_tag = target.result.os.tag,
+        .abi = target.result.abi,
+        .cpu_model = .{ .explicit = model },
+        .os_version_min = target.query.os_version_min,
+        .glibc_version = target.query.glibc_version,
+    });
+}
+
+fn addLlama(b: *std.Build, step: *std.Build.Step.Compile, llama: Llama) void {
+    step.linkLibCpp();
+    step.addIncludePath(b.path("vendor/llama.cpp/include"));
+    step.addIncludePath(b.path("vendor/llama.cpp/ggml/include"));
+    step.linkLibrary(llama.core);
+    step.linkLibrary(llama.cpu);
 }
 
 /// Vendored libssh2 1.11.1 (vendor/libssh2-1.11.1) with the OpenSSL
@@ -252,6 +358,7 @@ fn addApp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
     addDockIcon(b, exe);
     addYouneekPlugin(b, exe);
     addLua(b, exe, target);
+    addLlama(b, exe, llamaFor(b, target));
     addLibssh2(b, exe, target);
     addDefaultConfig(b, exe);
     addChangelog(b, exe);
@@ -386,6 +493,16 @@ fn addRelease(b: *std.Build, target: std.Build.ResolvedTarget, version: []const 
         }
     }
 
+    // The built-in AI model (packaging/fetch-ai-model.sh). The app looks
+    // for it next to the binary: share/death-terminal/models (Linux, macOS
+    // .app Resources/share, AppImage, .deb/.rpm) or models\ (Windows).
+    if (b.option([]const u8, "ai-model-dir", "With release: folder holding the built-in AI model (.gguf) and its license, bundled into the packages")) |dir| {
+        const models = if (t.os.tag == .windows) b.fmt("{s}/models", .{stage}) else b.fmt("{s}/share/death-terminal/models", .{stage});
+        for ([_][]const u8{ "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf", "LICENSE-qwen2.5-coder.txt" }) |f| {
+            files.append(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ dir, f }) }, .{ .custom = models }, f).step) catch @panic("OOM");
+        }
+    }
+
     const archive = b.addSystemCommand(&.{ "python3", "packaging/archive.py" });
     archive.addArg(b.getInstallPath(.prefix, "release"));
     archive.addArg(name);
@@ -464,6 +581,7 @@ pub fn build(b: *std.Build) void {
     addDockIcon(b, unit_tests);
     addYouneekPlugin(b, unit_tests);
     addLua(b, unit_tests, target);
+    addLlama(b, unit_tests, llamaFor(b, target));
     addLibssh2(b, unit_tests, target);
     addDefaultConfig(b, unit_tests);
     addChangelog(b, unit_tests);
@@ -480,6 +598,7 @@ pub fn build(b: *std.Build) void {
     addPlatform(b, bench_exe, target);
     addFonts(b, bench_exe);
     addLua(b, bench_exe, target);
+    addLlama(b, bench_exe, llamaFor(b, target));
     addDefaultConfig(b, bench_exe);
     addVersion(b, bench_exe, version);
     const run_bench = b.addRunArtifact(bench_exe);

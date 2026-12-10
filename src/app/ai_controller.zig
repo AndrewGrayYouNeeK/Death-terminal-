@@ -16,6 +16,7 @@ const ask = @import("../ai/ask.zig");
 const ghost_explain = @import("../ghost/explain.zig");
 const doctor = @import("../ai/doctor.zig");
 const local = @import("../ai/local.zig");
+const builtin_ai = @import("../ai/builtin.zig");
 const si = terminal.shell_integration;
 
 const Terminal = terminal.Terminal;
@@ -43,6 +44,10 @@ pub const Settings = struct {
     local_model: []const u8 = doctor.default_model,
     /// Off by default so tests never spawn a server; the app turns it on.
     local_autostart: bool = false,
+    /// Built-in model (llama.cpp in-process). Off by default so tests
+    /// never load a model or start a download; the app turns it on.
+    builtin_enabled: bool = false,
+    builtin: builtin_ai.Settings = .{},
     /// Shell program for the context ("" = $SHELL).
     shell: []const u8 = "",
     /// "user@host" when the terminal runs an SSH session (see context.zig).
@@ -67,6 +72,15 @@ pub const Settings = struct {
             .local_endpoint = cfg.ai_local_endpoint,
             .local_model = cfg.ai_local_model,
             .local_autostart = cfg.ai_local_autostart,
+            .builtin_enabled = cfg.ai_builtin_enabled,
+            .builtin = .{
+                .enabled = cfg.ai_builtin_enabled,
+                .model = cfg.ai_builtin_model,
+                .threads = cfg.ai_builtin_threads,
+                .context = cfg.ai_builtin_context,
+                .idle_unload_s = cfg.ai_builtin_idle_s,
+                .auto_download = cfg.ai_builtin_auto_download,
+            },
             .shell = cfg.shell_program,
         };
     }
@@ -82,7 +96,12 @@ pub const Settings = struct {
             .fallback_model = self.local_model,
             .local_min_timeout_ms = local_min_timeout_ms,
             .autostart_ollama = self.local_autostart,
+            .builtin = if (self.builtin_enabled) builtinHook() else null,
         };
+    }
+
+    fn usesBuiltin(self: Settings) bool {
+        return self.builtin_enabled and builtin_ai.cpuSupported();
     }
 
     /// Endpoint and model the offline hint talks about: the local server
@@ -92,6 +111,25 @@ pub const Settings = struct {
         return .{ .endpoint = self.endpoint, .model = self.model };
     }
 };
+
+/// The process-wide built-in model, as the engine sees it.
+fn builtinHook() engine_mod.Builtin {
+    const H = struct {
+        fn llm(ctx: *anyopaque) *builtin_ai.Llm {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn ready(ctx: *anyopaque) bool {
+            return llm(ctx).availability() == .ready;
+        }
+        fn prepare(ctx: *anyopaque) void {
+            _ = builtin_ai.ensureDownloadStarted(llm(ctx));
+        }
+        fn generate(ctx: *anyopaque, messages: []const openai.Message, max_tokens: u32, cancel: *openai.Cancel, sink_ctx: *anyopaque, on_delta: *const fn (*anyopaque, []const u8) bool) openai.Error!void {
+            return llm(ctx).generate(messages, max_tokens, cancel, .{ .ctx = sink_ctx, .onDelta = on_delta });
+        }
+    };
+    return .{ .ctx = builtin_ai.shared(), .ready = H.ready, .prepare = H.prepare, .generate = H.generate };
+}
 
 /// A cold local model load (first request after start) takes seconds.
 const local_min_timeout_ms: u32 = 30_000;
@@ -127,6 +165,8 @@ pub const Controller = struct {
     /// `.ready` while a request is in flight, so the label needs these.
     explain_pending: bool = false,
     summary_pending: bool = false,
+    /// Backing for the "AI: downloading N%" label.
+    label_buf: [32]u8 = undefined,
     /// The first offline failure explains itself once. Later failures keep the badge only.
     offline_hinted: bool = false,
     /// Plugins' `ai_suggestion` hook (set by the event loop).
@@ -199,6 +239,7 @@ pub const Controller = struct {
     }
 
     fn startEngine(self: *Controller) void {
+        if (self.settings.builtin_enabled) builtin_ai.shared().configure(self.settings.builtin);
         if (!self.settings.enabled) return;
         self.engine = Engine.init(self.allocator, self.settings.engineOptions()) catch |err| blk: {
             std.debug.print("ai: cannot start the worker ({s}); suggestions off\n", .{@errorName(err)});
@@ -237,6 +278,7 @@ pub const Controller = struct {
                 was.local_autostart != settings.local_autostart or !std.mem.eql(u8, was.local_endpoint, settings.local_endpoint) or
                 !std.mem.eql(u8, was.local_model, settings.local_model))
             {
+                if (settings.builtin_enabled) builtin_ai.shared().configure(settings.builtin);
                 e.setOptions(settings.engineOptions()) catch {};
             }
         } else self.startEngine();
@@ -690,7 +732,7 @@ pub const Controller = struct {
         var head: [160]u8 = undefined;
         var detail: [160]u8 = undefined;
         const tgt = self.settings.hintTarget();
-        const h = doctor.hint(&head, &detail, tgt.endpoint, tgt.model, status);
+        const h = self.builtinHint(&head, &detail) orelse doctor.hint(&head, &detail, tgt.endpoint, tgt.model, status);
         return std.fmt.bufPrint(buf, "{s} {s}", .{ h.headline, h.detail }) catch "AI offline.";
     }
 
@@ -699,13 +741,51 @@ pub const Controller = struct {
         if (!self.settings.enabled or self.engine == null) return "AI off";
         if (self.thinking()) return "AI thinking";
         const e = self.engine.?;
+        const provider = e.activeProvider();
+        if (provider != .primary or e.getStatus() == .offline) {
+            if (self.downloadPercent()) |pct| {
+                return std.fmt.bufPrint(&self.label_buf, "AI: downloading {d}%", .{pct}) catch "AI: downloading";
+            }
+        }
         if (e.getStatus() == .offline) return "AI offline";
+        if (provider == .builtin) return "AI: built-in";
         var buf: [256]u8 = undefined;
         const name = local.providerName(e.activeEndpoint(&buf));
         if (std.mem.eql(u8, name, "local")) return "AI: local";
         if (std.mem.eql(u8, name, "Grok")) return "AI: Grok";
         if (std.mem.eql(u8, name, "OpenAI")) return "AI: OpenAI";
         return "AI: online";
+    }
+
+    /// Progress of the built-in model download, while one runs.
+    fn downloadPercent(self: *const Controller) ?u8 {
+        if (!self.settings.usesBuiltin()) return null;
+        const d = builtin_ai.download();
+        if (d.getState() != .running) return null;
+        return d.percent() orelse 0;
+    }
+
+    /// Hint for a built-in model that is not there yet.
+    fn builtinHint(self: *Controller, head: []u8, detail: []u8) ?doctor.Hint {
+        if (!self.settings.usesBuiltin()) return null;
+        const e = self.engine orelse return null;
+        if (e.activeProvider() != .builtin) return null;
+        const d = builtin_ai.download();
+        switch (d.getState()) {
+            .running => return .{
+                .headline = std.fmt.bufPrint(head, "Downloading the built-in AI model ({d}%).", .{d.percent() orelse 0}) catch "Downloading the built-in AI model.",
+                .detail = "One time, about 470 MB. Suggestions start when it finishes; after that no network is needed.",
+            },
+            .failed => return .{
+                .headline = std.fmt.bufPrint(head, "Built-in AI model download failed: {s}", .{d.errorText()}) catch "Built-in AI model download failed.",
+                .detail = "Run: deathterminal --ai-setup",
+            },
+            else => {
+                if (builtin_ai.shared().availability() == .ready) return null;
+                _ = detail;
+                return .{ .headline = "The built-in AI model is not installed.", .detail = "Run: deathterminal --ai-setup (one download, about 470 MB)" };
+            },
+        }
     }
 
     fn thinking(self: *const Controller) bool {
@@ -748,7 +828,7 @@ pub const Controller = struct {
         var head: [160]u8 = undefined;
         var detail: [160]u8 = undefined;
         const tgt = self.settings.hintTarget();
-        const h = doctor.hint(&head, &detail, tgt.endpoint, tgt.model, why);
+        const h = self.builtinHint(&head, &detail) orelse doctor.hint(&head, &detail, tgt.endpoint, tgt.model, why);
         ui.setNotice(.info, h.headline, &.{h.detail}, 15000, std.time.milliTimestamp()) catch return false;
         return true;
     }
@@ -1181,4 +1261,47 @@ test "controller: the badge names the provider (Grok, or local when offline or k
     var nf = Controller.init(t.allocator, .{ .endpoint = "https://api.x.ai/v1", .model = "grok-4.7", .api_key_env = "DT_TEST_SURELY_UNSET_KEY_VAR", .local_fallback = false });
     defer nf.deinit();
     try t.expectEqualStrings("AI: Grok", nf.statusLabel());
+}
+
+test "live: an unreachable Grok endpoint falls to the built-in model (DT_LIVE_MODEL=path)" {
+    const path = env_mod.get("DT_LIVE_MODEL") orelse return error.SkipZigTest;
+    if (!builtin_ai.cpuSupported()) return error.SkipZigTest;
+    builtin_ai.shared().configure(.{ .model = path, .auto_download = false });
+    const e = try Engine.init(t.allocator, .{
+        .endpoint = "https://api.x.ai/v1",
+        .model = "grok-4.7",
+        .api_key_env = "XAI_API_KEY",
+        .timeout_ms = 3000,
+        .builtin = builtinHook(),
+    });
+    defer e.deinit();
+    const messages = [_]openai.Message{
+        .{ .role = "system", .content = "Reply with one shell command and nothing else." },
+        .{ .role = "user", .content = "show disk usage of the current folder" },
+    };
+    const start = std.time.milliTimestamp();
+    const g = try e.submit(.ask, &messages, 48, 0);
+    var first_ms: i64 = -1;
+    var text: []u8 = &.{};
+    defer if (text.len > 0) t.allocator.free(text);
+    while (std.time.milliTimestamp() - start < 60_000) {
+        var fds = [_]io.PollFd{io.pollFd(e.wakeFd(), io.POLL.IN)};
+        _ = io.poll(&fds, 20);
+        if (try e.take(t.allocator)) |u| {
+            if (u.gen != g) {
+                t.allocator.free(u.text);
+                continue;
+            }
+            if (first_ms < 0 and u.text.len > 0) first_ms = std.time.milliTimestamp() - start;
+            if (text.len > 0) t.allocator.free(text);
+            text = u.text;
+            if (u.done) {
+                try t.expect(u.failed == null);
+                break;
+            }
+        }
+    }
+    std.debug.print("\nchain (Grok unreachable -> built-in): first text {d} ms, total {d} ms, provider {s}: {s}\n", .{ first_ms, std.time.milliTimestamp() - start, @tagName(e.served_by), text });
+    try t.expectEqual(engine_mod.Provider.builtin, e.served_by);
+    try t.expect(text.len > 0);
 }

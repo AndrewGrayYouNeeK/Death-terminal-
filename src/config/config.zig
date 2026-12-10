@@ -132,7 +132,8 @@ pub const Config = struct {
     ai_enabled: bool = true,
     /// API root. `api.x.ai` and `us.api.x.ai` use `/responses` (Grok 4.7);
     /// every other host uses `/chat/completions`.
-    ai_endpoint: []const u8 = "http://localhost:11434/v1",
+    /// "builtin" (default) = the model built into the app; no server.
+    ai_endpoint: []const u8 = "builtin",
     ai_model: []const u8 = "qwen2.5-coder:0.5b",
     /// "" = low on xAI, omitted elsewhere. Or low, medium, high, xhigh.
     ai_reasoning: []const u8 = "",
@@ -170,6 +171,18 @@ pub const Config = struct {
     ai_local_model: []const u8 = "qwen2.5-coder:0.5b",
     /// Run "ollama serve" in the background when the local server is down.
     ai_local_autostart: bool = true,
+    /// Built-in AI (llama.cpp inside the app, docs/AI.md). Used when the
+    /// endpoint is "builtin", and after a remote endpoint that is down.
+    ai_builtin_enabled: bool = true,
+    /// GGUF file ("" = the bundled or downloaded Qwen2.5-Coder 0.5B).
+    ai_builtin_model: []const u8 = "",
+    /// CPU threads (0 = half the cores, at most 8).
+    ai_builtin_threads: u16 = 0,
+    ai_builtin_context: u32 = 4096,
+    /// Free the model's memory after this long unused.
+    ai_builtin_idle_s: u32 = 300,
+    /// Download the model on first use when it is not bundled.
+    ai_builtin_auto_download: bool = true,
     /// Load the OSC 133 shell integration into bash/zsh/fish.
     shell_integration: bool = true,
     /// Built-in SSH client (docs/SSH.md).
@@ -704,7 +717,7 @@ test "config: absent file keeps the defaults and writes nothing" {
     try testing.expect(!diags.hasErrors());
     try testing.expectEqualStrings("death", cfg.theme);
     try testing.expect(cfg.ai_enabled);
-    try testing.expectEqualStrings("http://localhost:11434/v1", cfg.ai_endpoint);
+    try testing.expectEqualStrings("builtin", cfg.ai_endpoint);
     try testing.expectEqualStrings("qwen2.5-coder:0.5b", cfg.ai_model);
 }
 
