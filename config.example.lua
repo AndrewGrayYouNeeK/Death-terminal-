@@ -131,6 +131,15 @@ config.ai.timeout_ms = 5000          -- give up on a request after this long (x.
 -- config.ai.api_key_env = "XAI_API_KEY"
 -- config.ai.reasoning = "low"        -- ghost text; "high" or "xhigh" thinks longer
 -- config.ai.timeout_ms = 20000
+-- Offline AI: when the endpoint above is a remote API that cannot be reached
+-- (or its key variable is unset), the same features run on local Ollama.
+-- "deathterminal --ai-setup" installs Ollama and pulls the model.
+config.ai.offline = {
+  fallback = true,                   -- use the local server when the endpoint is down
+  endpoint = "http://127.0.0.1:11434/v1",  -- Ollama; llama.cpp's llama-server works too
+  model = "qwen2.5-coder:0.5b",
+  autostart = true,                  -- run "ollama serve" in the background when it is down
+}
 config.ai.debounce_ms = 300          -- typing pause before asking
 config.ai.max_tokens = 64            -- per suggestion request
 config.ai.explain_max_tokens = 400   -- per "explain last error" answer
@@ -145,6 +154,7 @@ config.ai.voice = {
   enabled = true,
   voice_id = "QMnwdN2oOwNXPcl9oXIl",  -- ElevenLabs voice. Default is Andrew's "GQ" clone.
   model = "eleven_flash_v2_5",
+  offline = true,                    -- ElevenLabs unreachable: macOS say / Windows SAPI / espeak
 }
 
 -- Muscle memory (local only; see docs/MUSCLE_MEMORY.md) -------------------

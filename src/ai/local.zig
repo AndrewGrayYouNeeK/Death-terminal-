@@ -11,7 +11,7 @@
 //! Bundling llama-server would mean a GPU build per platform in the
 //! nightly pipeline (which cross-compiles from Linux and cannot build
 //! Metal), plus our own model downloader. Any OpenAI-compatible local
-//! server still works: point config.ai.local.endpoint at llama.cpp's
+//! server still works: point config.ai.offline.endpoint at llama.cpp's
 //! llama-server (http://127.0.0.1:8080/v1) or LM Studio.
 
 const std = @import("std");

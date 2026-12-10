@@ -15,6 +15,7 @@ const context = @import("../ai/context.zig");
 const ask = @import("../ai/ask.zig");
 const ghost_explain = @import("../ghost/explain.zig");
 const doctor = @import("../ai/doctor.zig");
+const local = @import("../ai/local.zig");
 const si = terminal.shell_integration;
 
 const Terminal = terminal.Terminal;
@@ -36,6 +37,12 @@ pub const Settings = struct {
     /// Ask the Output (Ctrl+Shift+Q). `ask_max_lines` is the tail sent.
     ask_enabled: bool = true,
     ask_max_lines: u16 = 200,
+    /// Offline fallback (see engine.Options.fallback_endpoint).
+    local_fallback: bool = true,
+    local_endpoint: []const u8 = local.default_endpoint,
+    local_model: []const u8 = doctor.default_model,
+    /// Off by default so tests never spawn a server; the app turns it on.
+    local_autostart: bool = false,
     /// Shell program for the context ("" = $SHELL).
     shell: []const u8 = "",
     /// "user@host" when the terminal runs an SSH session (see context.zig).
@@ -56,14 +63,38 @@ pub const Settings = struct {
             .output_lines = cfg.ai_output_lines,
             .ask_enabled = cfg.ai_ask_enabled,
             .ask_max_lines = cfg.ai_ask_max_lines,
+            .local_fallback = cfg.ai_local_fallback,
+            .local_endpoint = cfg.ai_local_endpoint,
+            .local_model = cfg.ai_local_model,
+            .local_autostart = cfg.ai_local_autostart,
             .shell = cfg.shell_program,
         };
     }
 
     fn engineOptions(self: Settings) engine_mod.Options {
-        return .{ .endpoint = self.endpoint, .model = self.model, .api_key_env = self.api_key_env, .reasoning = self.reasoning, .timeout_ms = self.timeout_ms };
+        return .{
+            .endpoint = self.endpoint,
+            .model = self.model,
+            .api_key_env = self.api_key_env,
+            .reasoning = self.reasoning,
+            .timeout_ms = self.timeout_ms,
+            .fallback_endpoint = if (self.local_fallback) self.local_endpoint else "",
+            .fallback_model = self.local_model,
+            .local_min_timeout_ms = local_min_timeout_ms,
+            .autostart_ollama = self.local_autostart,
+        };
+    }
+
+    /// Endpoint and model the offline hint talks about: the local server
+    /// when it backs up a remote endpoint.
+    fn hintTarget(self: Settings) struct { endpoint: []const u8, model: []const u8 } {
+        if (self.local_fallback and !local.isLocal(self.endpoint)) return .{ .endpoint = self.local_endpoint, .model = self.local_model };
+        return .{ .endpoint = self.endpoint, .model = self.model };
     }
 };
+
+/// A cold local model load (first request after start) takes seconds.
+const local_min_timeout_ms: u32 = 30_000;
 
 /// Shortest input worth asking about.
 const min_input = 2;
@@ -202,7 +233,9 @@ pub const Controller = struct {
         if (self.engine) |e| {
             if (!std.mem.eql(u8, was.endpoint, settings.endpoint) or !std.mem.eql(u8, was.model, settings.model) or
                 !std.mem.eql(u8, was.api_key_env, settings.api_key_env) or !std.mem.eql(u8, was.reasoning, settings.reasoning) or
-                was.timeout_ms != settings.timeout_ms)
+                was.timeout_ms != settings.timeout_ms or was.local_fallback != settings.local_fallback or
+                was.local_autostart != settings.local_autostart or !std.mem.eql(u8, was.local_endpoint, settings.local_endpoint) or
+                !std.mem.eql(u8, was.local_model, settings.local_model))
             {
                 e.setOptions(settings.engineOptions()) catch {};
             }
@@ -656,7 +689,8 @@ pub const Controller = struct {
     fn offlineLine(self: *Controller, buf: []u8, status: []const u8) []const u8 {
         var head: [160]u8 = undefined;
         var detail: [160]u8 = undefined;
-        const h = doctor.hint(&head, &detail, self.settings.endpoint, self.settings.model, status);
+        const tgt = self.settings.hintTarget();
+        const h = doctor.hint(&head, &detail, tgt.endpoint, tgt.model, status);
         return std.fmt.bufPrint(buf, "{s} {s}", .{ h.headline, h.detail }) catch "AI offline.";
     }
 
@@ -664,8 +698,14 @@ pub const Controller = struct {
     pub fn statusLabel(self: *Controller) []const u8 {
         if (!self.settings.enabled or self.engine == null) return "AI off";
         if (self.thinking()) return "AI thinking";
-        if (self.engine.?.getStatus() == .offline) return "AI offline";
-        return "AI ready";
+        const e = self.engine.?;
+        if (e.getStatus() == .offline) return "AI offline";
+        var buf: [256]u8 = undefined;
+        const name = local.providerName(e.activeEndpoint(&buf));
+        if (std.mem.eql(u8, name, "local")) return "AI: local";
+        if (std.mem.eql(u8, name, "Grok")) return "AI: Grok";
+        if (std.mem.eql(u8, name, "OpenAI")) return "AI: OpenAI";
+        return "AI: online";
     }
 
     fn thinking(self: *const Controller) bool {
@@ -707,7 +747,8 @@ pub const Controller = struct {
         const why = e.statusText(&why_buf);
         var head: [160]u8 = undefined;
         var detail: [160]u8 = undefined;
-        const h = doctor.hint(&head, &detail, self.settings.endpoint, self.settings.model, why);
+        const tgt = self.settings.hintTarget();
+        const h = doctor.hint(&head, &detail, tgt.endpoint, tgt.model, why);
         ui.setNotice(.info, h.headline, &.{h.detail}, 15000, std.time.milliTimestamp()) catch return false;
         return true;
     }
@@ -1073,7 +1114,7 @@ test "controller: the status label is thinking, ready, offline, or off" {
     var c = Controller.init(t.allocator, .{});
     defer c.deinit();
     try t.expect(c.engine != null);
-    try t.expectEqualStrings("AI ready", c.statusLabel());
+    try t.expectEqualStrings("AI: local", c.statusLabel());
     c.explain_pending = true;
     try t.expectEqualStrings("AI thinking", c.statusLabel());
     c.explain_pending = false;

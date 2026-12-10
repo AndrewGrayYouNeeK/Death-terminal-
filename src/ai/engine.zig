@@ -363,6 +363,9 @@ pub const Engine = struct {
                     tried_primary = true;
                     const key: ?[]const u8 = if (opts.api_key_env.len > 0) env_mod.get(opts.api_key_env) else null;
                     primary_err = self.attempt(&job, opts, opts.endpoint, opts.model, key, opts.reasoning);
+                    if (primary_err) |pe| if (pe == error.Offline and !fallback and opts.autostart_ollama and local.isLocal(opts.endpoint) and self.autostart(opts.endpoint)) {
+                        primary_err = self.attempt(&job, opts, opts.endpoint, opts.model, key, opts.reasoning);
+                    };
                     err = primary_err;
                 }
                 if (fallback and (skip_primary or (primary_err != null and fallbackWorthy(primary_err.?) and self.nothingStreamed()))) {

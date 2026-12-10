@@ -160,6 +160,16 @@ pub const Config = struct {
     /// ElevenLabs voice id. Default is Andrew's "GQ" clone.
     ai_voice_id: []const u8 = "QMnwdN2oOwNXPcl9oXIl",
     ai_voice_model: []const u8 = "eleven_flash_v2_5",
+    /// When ElevenLabs cannot be reached, speak with the system voice
+    /// (macOS say, Windows SAPI, espeak on Linux).
+    ai_voice_offline: bool = true,
+    /// Offline AI (docs/AI.md): when ai_endpoint is a remote API that is
+    /// unreachable or whose key variable is unset, use this local server.
+    ai_local_fallback: bool = true,
+    ai_local_endpoint: []const u8 = "http://127.0.0.1:11434/v1",
+    ai_local_model: []const u8 = "qwen2.5-coder:0.5b",
+    /// Run "ollama serve" in the background when the local server is down.
+    ai_local_autostart: bool = true,
     /// Load the OSC 133 shell integration into bash/zsh/fish.
     shell_integration: bool = true,
     /// Built-in SSH client (docs/SSH.md).
