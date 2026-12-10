@@ -34,6 +34,7 @@ vendor/*
 !vendor/lua-5.4.7/
 !vendor/libssh2-1.11.1/
 !vendor/vulkan-headers/
+!vendor/llama.cpp/
 
 # Distribution
 packaging/.cache/
