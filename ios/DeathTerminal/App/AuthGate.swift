@@ -7,7 +7,6 @@ import SwiftUI
 struct AuthGate<Content: View>: View {
     @StateObject private var auth = DTAuth()
     @Environment(\.scenePhase) private var phase
-    private var green: Color { Theme.green }
     private let content: () -> Content
 
     init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
@@ -28,6 +27,7 @@ struct AuthGate<Content: View>: View {
 @MainActor
 struct DTLoginView: View {
     @EnvironmentObject private var auth: DTAuth
+    private var green: Color { Theme.green }
     enum Mode { case logIn, signUp, reset }
     @State private var mode: Mode = .logIn
     @State private var email = ""
