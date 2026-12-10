@@ -1,6 +1,8 @@
 # Release workflow. The copy to edit is packaging/ci/release.yml; the
 # installed file is .github/workflows/release.yml (keep them identical).
 # On a v* tag, build every artifact and attach it to a draft GitHub release.
+# A manual run (workflow_dispatch) is a dry run: it builds and signs, uploads
+# workflow artifacts, and never creates a tag or a release.
 # macOS artifacts are signed and notarized on macos-latest when every Apple
 # secret in packaging/SIGNING.md is set; otherwise the cross-compiled
 # artifacts are uploaded unsigned. Windows signing is still a TODO.
@@ -146,8 +148,34 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS
+      # Fill the Homebrew / winget / Scoop / Flatpak manifests from the real
+      # checksums so they can be reviewed on the draft release. Nothing is
+      # submitted anywhere; distribute.yml only runs when the release is
+      # published by hand.
+      - name: Fill store manifests
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          cp -a packaging "$RUNNER_TEMP/pk"
+          bash "$RUNNER_TEMP/pk/update-manifests.sh" "$ver" dist/SHA256SUMS
+          tar -C "$RUNNER_TEMP/pk" -czf "dist/store-manifests-$ver.tar.gz" homebrew winget scoop flatpak
+          (cd dist && sha256sum "store-manifests-$ver.tar.gz" >> SHA256SUMS)
+      - name: Dry run summary
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "Not a tag run: no release is created." >> "$GITHUB_STEP_SUMMARY"
+          (cd dist && ls -l && cat SHA256SUMS) | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          name: dry-run-dist
+          path: dist/*
+          retention-days: 3
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           name: YouNeeK Death Terminal ${{ github.ref_name }}
           files: dist/*

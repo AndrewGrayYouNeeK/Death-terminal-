@@ -1,0 +1,107 @@
+# Runs ONLY when a release is published by hand (draft -> Publish). It never
+# creates a tag or a release. Every job is skipped unless its secret/variable
+# exists, so an unconfigured repo does nothing. See docs/STORES.md.
+name: Distribute
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  homebrew-tap:
+    name: Homebrew tap
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+    steps:
+      - name: Skip when not configured
+        if: ${{ env.TAP_TOKEN == '' || env.TAP_REPO == '' }}
+        run: echo "HOMEBREW_TAP_TOKEN or HOMEBREW_TAP_REPO not set; skipping." >> "$GITHUB_STEP_SUMMARY"
+      - name: Download filled manifests
+        if: ${{ env.TAP_TOKEN != '' && env.TAP_REPO != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ github.event.release.tag_name }}" -R "$GITHUB_REPOSITORY" -p 'store-manifests-*.tar.gz' -D "$RUNNER_TEMP/m"
+          tar -xzf "$RUNNER_TEMP"/m/store-manifests-*.tar.gz -C "$RUNNER_TEMP/m"
+      - uses: actions/checkout@v4
+        if: ${{ env.TAP_TOKEN != '' && env.TAP_REPO != '' }}
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: repo
+      - name: Commit to the repo
+        if: ${{ env.TAP_TOKEN != '' && env.TAP_REPO != '' }}
+        run: |
+          cd repo
+          mkdir -p Casks Formula
+          cp "$RUNNER_TEMP/m/homebrew/Casks/deathterminal.rb" Casks/
+          cp "$RUNNER_TEMP/m/homebrew/Formula/deathterminal.rb" Formula/
+          git config user.name "death-terminal release bot"
+          git config user.email "noreply@github.com"
+          git add -A
+          git diff --cached --quiet && { echo "already current"; exit 0; }
+          git commit -m "deathterminal ${{ github.event.release.tag_name }}"
+          git push
+
+  scoop-bucket:
+    name: Scoop bucket
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    env:
+      BUCKET_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+    steps:
+      - name: Skip when not configured
+        if: ${{ env.BUCKET_TOKEN == '' || env.BUCKET_REPO == '' }}
+        run: echo "HOMEBREW_TAP_TOKEN or SCOOP_BUCKET_REPO not set; skipping." >> "$GITHUB_STEP_SUMMARY"
+      - name: Download filled manifests
+        if: ${{ env.BUCKET_TOKEN != '' && env.BUCKET_REPO != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ github.event.release.tag_name }}" -R "$GITHUB_REPOSITORY" -p 'store-manifests-*.tar.gz' -D "$RUNNER_TEMP/m"
+          tar -xzf "$RUNNER_TEMP"/m/store-manifests-*.tar.gz -C "$RUNNER_TEMP/m"
+      - uses: actions/checkout@v4
+        if: ${{ env.BUCKET_TOKEN != '' && env.BUCKET_REPO != '' }}
+        with:
+          repository: ${{ vars.SCOOP_BUCKET_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: repo
+      - name: Commit to the repo
+        if: ${{ env.BUCKET_TOKEN != '' && env.BUCKET_REPO != '' }}
+        run: |
+          cd repo
+          mkdir -p bucket
+          cp "$RUNNER_TEMP/m/scoop/deathterminal.json" bucket/
+          git config user.name "death-terminal release bot"
+          git config user.email "noreply@github.com"
+          git add -A
+          git diff --cached --quiet && { echo "already current"; exit 0; }
+          git commit -m "deathterminal ${{ github.event.release.tag_name }}"
+          git push
+
+  winget:
+    name: winget-pkgs pull request
+    # Opens a PR on microsoft/winget-pkgs from the owner's fork. Only works
+    # after the first version was submitted by hand and accepted.
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: windows-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Skip when WINGET_TOKEN is not set
+        if: ${{ env.WINGET_TOKEN == '' }}
+        shell: bash
+        run: echo "WINGET_TOKEN not set; skipping." >> "$GITHUB_STEP_SUMMARY"
+      - uses: vedantmgoyal9/winget-releaser@v2
+        if: ${{ env.WINGET_TOKEN != '' }}
+        with:
+          identifier: DeathTerminal.DeathTerminal
+          installers-regex: '-x86_64-windows\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}

@@ -1,0 +1,90 @@
+# TestFlight pipeline for the iPhone app.
+# - Pull requests that touch ios/: unsigned Release archive with the iOS 26 SDK
+#   (App Store uploads require it). Never signs, never uploads.
+# - Manual run (workflow_dispatch): same compile check, then, only when all four
+#   App Store Connect secrets exist, a signed build uploaded to TestFlight.
+# It does not run on push, so merging never uploads a build by itself.
+name: iOS TestFlight
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["ios/**", ".github/workflows/ios-testflight.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  archive:
+    name: iOS 26 SDK archive (and TestFlight when secrets exist)
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          app="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
+          [ -n "$app" ] || { echo "no Xcode 26 installed"; ls -d /Applications/Xcode*; exit 1; }
+          sudo xcode-select -s "$app"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Cache SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: ios/.spm
+          key: spm26-${{ hashFiles('ios/project.yml') }}
+
+      - name: Unsigned Release archive
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project DeathTerminal.xcodeproj \
+            -scheme DeathTerminal \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/DeathTerminal.xcarchive \
+            -clonedSourcePackagesDirPath .spm \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tee build.log | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" || true
+          grep -q "ARCHIVE SUCCEEDED" build.log
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-archive-log
+          path: ios/build.log
+
+      - name: TestFlight upload (manual run, only when the secrets exist)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APP_STORE_CONNECT_API_KEY_ID" ] || [ -z "$APP_STORE_CONNECT_ISSUER_ID" ] || [ -z "$APP_STORE_CONNECT_API_KEY_P8" ] || [ -z "$APPLE_TEAM_ID" ]; then
+            echo "App Store Connect secrets not set: skipping TestFlight upload." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gem install fastlane -N
+          fastlane beta

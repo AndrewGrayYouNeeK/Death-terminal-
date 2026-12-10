@@ -1,0 +1,3 @@
+# Matches PRODUCT_BUNDLE_IDENTIFIER in ios/project.yml.
+app_identifier("com.github.andrewgrayyouneek.deathterminal.ios")
+team_id(ENV["APPLE_TEAM_ID"]) if ENV["APPLE_TEAM_ID"]

@@ -58,6 +58,10 @@ Dependencies (Swift Package Manager, pinned in `project.yml`):
 built on SwiftNIO SSH), and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)
 1.18.0 for the terminal.
 
+## TestFlight and the App Store
+
+See [docs/STORES.md](../docs/STORES.md) for the secrets, the App Store Connect checklist, and the manual workflow.
+
 ## Build
 
 You need Xcode 16 or later and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
