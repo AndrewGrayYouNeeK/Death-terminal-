@@ -619,6 +619,7 @@ test {
     _ = @import("ai/engine.zig");
     _ = @import("ai/voice.zig");
     _ = @import("ai/doctor.zig");
+    _ = @import("ai/local.zig");
     _ = @import("ai/henad.zig");
     _ = @import("ai/henad_cli.zig");
     _ = @import("app/ai_controller.zig");

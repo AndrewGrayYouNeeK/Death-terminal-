@@ -15,8 +15,12 @@ const env_mod = @import("../platform/env.zig");
 const io = @import("../platform/io.zig");
 const posix = std.posix;
 const openai = @import("openai.zig");
+const local = @import("local.zig");
 
 pub const Kind = enum { suggest, explain, ask, ghost_explain, summarize };
+
+/// Which server answers: the configured endpoint, or the local fallback.
+pub const Provider = enum(u8) { primary, local };
 
 pub const Status = enum(u8) {
     /// Nothing has failed (or the last request worked).
@@ -34,7 +38,29 @@ pub const Options = struct {
     timeout_ms: u32 = 5000,
     /// "" = automatic (low on xAI, omitted elsewhere).
     reasoning: []const u8 = "",
+    /// Offline fallback: a local OpenAI-compatible server (Ollama) used
+    /// when the endpoint above is unreachable, fails before streaming any
+    /// text, or its key variable is unset. "" = no fallback. Ignored when
+    /// the endpoint is itself local.
+    fallback_endpoint: []const u8 = "",
+    fallback_model: []const u8 = "",
+    /// Timeout floor for local endpoints: a cold model load takes seconds.
+    local_min_timeout_ms: u32 = 0,
+    /// Run "ollama serve" once when the local server refuses connections.
+    autostart_ollama: bool = false,
 };
+
+/// The fallback applies (a remote endpoint with a distinct local server).
+pub fn hasFallback(o: Options) bool {
+    return o.fallback_endpoint.len > 0 and !local.isLocal(o.endpoint) and !std.mem.eql(u8, o.fallback_endpoint, o.endpoint);
+}
+
+/// The options name a key variable that is unset or empty.
+pub fn keyMissing(o: Options) bool {
+    if (o.api_key_env.len == 0) return false;
+    const k = env_mod.get(o.api_key_env) orelse return true;
+    return std.mem.trim(u8, k, " \t\r\n").len == 0;
+}
 
 pub const Update = struct {
     gen: u64,
@@ -93,6 +119,14 @@ pub const Engine = struct {
     retry_at_ms: i64 = 0,
     /// Requests actually sent (tests).
     requests: u64 = 0,
+    /// Requests sent to the local fallback (tests).
+    local_requests: u64 = 0,
+    /// Outcome of the last local fallback attempt.
+    local_status: Status = .ready,
+    /// Who answered the last successful request.
+    served_by: Provider = .primary,
+    /// Worker thread only: "ollama serve" was already tried this session.
+    autostart_tried: bool = false,
     /// Reused across requests on the worker thread. `chatStream` returns
     /// the socket to this pool when the server allows keep-alive.
     http: std.http.Client,
@@ -138,6 +172,10 @@ pub const Engine = struct {
             .api_key_env = try a.dupe(u8, o.api_key_env),
             .timeout_ms = o.timeout_ms,
             .reasoning = try a.dupe(u8, o.reasoning),
+            .fallback_endpoint = try a.dupe(u8, o.fallback_endpoint),
+            .fallback_model = try a.dupe(u8, o.fallback_model),
+            .local_min_timeout_ms = o.local_min_timeout_ms,
+            .autostart_ollama = o.autostart_ollama,
         };
     }
 
@@ -153,6 +191,7 @@ pub const Engine = struct {
         self.opts_arena = arena;
         self.opts = copy;
         self.status = .ready;
+        self.local_status = .ready;
         self.backoff_ms = 0;
         self.retry_at_ms = 0;
     }
@@ -216,10 +255,34 @@ pub const Engine = struct {
         };
     }
 
+    /// Offline only when nothing can answer: the endpoint failed (or has
+    /// no key) and so did the local fallback, if there is one.
     pub fn getStatus(self: *Engine) Status {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return self.status;
+        if (!hasFallback(self.opts)) return self.status;
+        if (self.status == .ready and !keyMissing(self.opts)) return .ready;
+        return self.local_status;
+    }
+
+    /// Who will answer the next request.
+    pub fn activeProvider(self: *Engine) Provider {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!hasFallback(self.opts)) return .primary;
+        if (keyMissing(self.opts) or self.status == .offline) return .local;
+        return .primary;
+    }
+
+    /// Endpoint of the active provider, copied into buf.
+    pub fn activeEndpoint(self: *Engine, buf: []u8) []const u8 {
+        const p = self.activeProvider();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const src = if (p == .local) self.opts.fallback_endpoint else self.opts.endpoint;
+        const n = @min(buf.len, src.len);
+        @memcpy(buf[0..n], src[0..n]);
+        return buf[0..n];
     }
 
     /// Why the engine is offline ("connection refused", "HTTP 404", ...).
@@ -260,6 +323,8 @@ pub const Engine = struct {
             var opts_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer opts_arena.deinit();
             var skip_offline = false;
+            var skip_primary = false;
+            var fallback = false;
             {
                 self.mutex.lock();
                 defer self.mutex.unlock();
@@ -278,40 +343,105 @@ pub const Engine = struct {
                     job.deinit();
                     continue;
                 };
-                skip_offline = job.kind == .suggest and self.status == .offline and std.time.milliTimestamp() < self.retry_at_ms;
+                fallback = hasFallback(opts);
+                const backing_off = self.status == .offline and std.time.milliTimestamp() < self.retry_at_ms;
+                // With a local fallback, a down (or keyless) endpoint is
+                // skipped for every kind of request, so nothing waits on it.
+                skip_primary = fallback and (backing_off or keyMissing(opts));
+                skip_offline = !fallback and job.kind == .suggest and backing_off;
             }
             defer job.deinit();
 
             var err: ?openai.Error = null;
+            var primary_err: ?openai.Error = null;
+            var tried_primary = false;
+            var used: Provider = .primary;
             if (skip_offline) {
                 err = error.Offline;
             } else {
-                @atomicStore(u64, &self.requests, self.requests + 1, .seq_cst);
-                const key: ?[]const u8 = if (opts.api_key_env.len > 0) env_mod.get(opts.api_key_env) else null;
-                openai.chatStream(self.allocator, .{
-                    .endpoint = opts.endpoint,
-                    .model = opts.model,
-                    .api_key = key,
-                    .messages = job.messages,
-                    .max_tokens = job.max_tokens,
-                    .timeout_ms = opts.timeout_ms,
-                    .reasoning = opts.reasoning,
-                    .http = &self.http,
-                }, &self.cancel, Sink{ .engine = self, .gen = job.gen, .max_lines = job.max_lines }) catch |e| {
-                    err = e;
-                };
+                if (!skip_primary) {
+                    tried_primary = true;
+                    const key: ?[]const u8 = if (opts.api_key_env.len > 0) env_mod.get(opts.api_key_env) else null;
+                    primary_err = self.attempt(&job, opts, opts.endpoint, opts.model, key, opts.reasoning);
+                    err = primary_err;
+                }
+                if (fallback and (skip_primary or (primary_err != null and fallbackWorthy(primary_err.?) and self.nothingStreamed()))) {
+                    used = .local;
+                    err = self.attempt(&job, opts, opts.fallback_endpoint, opts.fallback_model, null, "");
+                    if (err) |e| if (e == error.Offline and opts.autostart_ollama and self.autostart(opts.fallback_endpoint)) {
+                        err = self.attempt(&job, opts, opts.fallback_endpoint, opts.fallback_model, null, "");
+                    };
+                }
             }
 
             self.mutex.lock();
             defer self.mutex.unlock();
+            if (tried_primary) {
+                const cancelled = if (primary_err) |e| e == error.Cancelled else false;
+                if (!cancelled) self.noteOutcome(primary_err);
+            }
             if (err) |e| if (e == error.Cancelled) continue;
-            if (!skip_offline) self.noteOutcome(err);
+            if (used == .local) {
+                self.local_status = if (err == null) .ready else .offline;
+                if (err == null) self.served_by = .local;
+            } else if (tried_primary and err == null) {
+                self.served_by = .primary;
+            }
             if (self.gen != job.gen) continue;
             self.result_done = true;
             self.result_err = err;
             self.result_dirty = true;
             self.wake();
         }
+    }
+
+    /// One streamed request to endpoint. Returns the error, if any.
+    fn attempt(self: *Engine, job: *const Job, opts: Options, endpoint: []const u8, model: []const u8, key: ?[]const u8, reasoning: []const u8) ?openai.Error {
+        _ = @atomicRmw(u64, &self.requests, .Add, 1, .seq_cst);
+        const is_local = local.isLocal(endpoint);
+        if (is_local and endpoint.ptr == opts.fallback_endpoint.ptr) _ = @atomicRmw(u64, &self.local_requests, .Add, 1, .seq_cst);
+        const timeout = if (is_local) @max(opts.timeout_ms, opts.local_min_timeout_ms) else opts.timeout_ms;
+        openai.chatStream(self.allocator, .{
+            .endpoint = endpoint,
+            .model = model,
+            .api_key = key,
+            .messages = job.messages,
+            .max_tokens = job.max_tokens,
+            .timeout_ms = timeout,
+            .reasoning = reasoning,
+            .http = &self.http,
+        }, &self.cancel, Sink{ .engine = self, .gen = job.gen, .max_lines = job.max_lines }) catch |e| return e;
+        return null;
+    }
+
+    fn nothingStreamed(self: *Engine) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.result.items.len == 0;
+    }
+
+    /// Start "ollama serve" once per session and wait (cancellably) for it.
+    fn autostart(self: *Engine, endpoint: []const u8) bool {
+        if (self.autostart_tried) return false;
+        self.autostart_tried = true;
+        const hp = local.hostPort(endpoint) orelse return false;
+        if (hp.port != 11434) return false;
+        const exe = local.findOllama(self.allocator) orelse return false;
+        defer self.allocator.free(exe);
+        if (!local.startServe(self.allocator, exe)) return false;
+        return local.waitUp(endpoint, 8000, &self.cancel, cancelRequested);
+    }
+
+    fn cancelRequested(c: *openai.Cancel) bool {
+        return c.isCancelled();
+    }
+
+    /// Errors that the local fallback can rescue.
+    fn fallbackWorthy(e: openai.Error) bool {
+        return switch (e) {
+            error.Cancelled, error.OutOfMemory => false,
+            else => true,
+        };
     }
 
     /// Update the offline state after a request (mutex held).
@@ -453,4 +583,102 @@ test "engine: the API key comes from the named environment variable" {
     const want = try std.fmt.allocPrint(t.allocator, "authorization: Bearer {s}", .{env_mod.get(key_var).?});
     defer t.allocator.free(want);
     try t.expect(std.ascii.indexOfIgnoreCase(srv.requests.items[0], want) != null);
+}
+
+test "engine: falls back to the local server when the endpoint is down" {
+    const replies = [_]mock.Reply{ .{ .chunks = mock.sse(&.{"ls -la\\n"}) }, .{ .chunks = mock.sse(&.{"pwd\\n"}) } };
+    const local_srv = try mock.MockServer.start(t.allocator, &replies);
+    defer local_srv.deinit();
+    var lbuf: [64]u8 = undefined;
+    // A remote-looking endpoint that refuses connections (TEST-NET, short timeout).
+    const e = try Engine.init(t.allocator, .{
+        .endpoint = "http://192.0.2.1:9/v1",
+        .model = "grok",
+        .timeout_ms = 300,
+        .fallback_endpoint = local_srv.url(&lbuf),
+        .fallback_model = "qwen2.5-coder:0.5b",
+    });
+    defer e.deinit();
+    try t.expectEqual(Provider.primary, e.activeProvider());
+    const g = try e.submit(.explain, &msgs, 32, 0);
+    const u = try waitDone(e, g, 5000);
+    defer t.allocator.free(u.text);
+    try t.expect(u.failed == null);
+    try t.expectEqualStrings("ls -la\n", u.text);
+    try t.expectEqual(Status.ready, e.getStatus());
+    try t.expectEqual(Provider.local, e.activeProvider());
+    try t.expectEqual(@as(u64, 1), e.local_requests);
+    // While the endpoint backs off, requests go straight to the local server.
+    const g2 = try e.submit(.suggest, &msgs, 32, 0);
+    const v2 = try waitDone(e, g2, 3000);
+    defer t.allocator.free(v2.text);
+    try t.expectEqualStrings("pwd\n", v2.text);
+    try t.expectEqual(@as(u64, 3), e.requests);
+    try t.expectEqual(@as(u64, 2), e.local_requests);
+    // The local model is asked for, with no key.
+    local_srv.mutex.lock();
+    defer local_srv.mutex.unlock();
+    try t.expect(std.mem.indexOf(u8, local_srv.requests.items[0], "qwen2.5-coder:0.5b") != null);
+    try t.expect(std.ascii.indexOfIgnoreCase(local_srv.requests.items[0], "authorization:") == null);
+}
+
+test "engine: an unset key variable goes straight to the local server" {
+    const replies = [_]mock.Reply{.{ .chunks = mock.sse(&.{"ok"}) }};
+    const local_srv = try mock.MockServer.start(t.allocator, &replies);
+    defer local_srv.deinit();
+    var lbuf: [64]u8 = undefined;
+    const e = try Engine.init(t.allocator, .{
+        .endpoint = "https://api.x.ai/v1",
+        .model = "grok-4.7",
+        .api_key_env = "DT_TEST_SURELY_UNSET_KEY_VAR",
+        .fallback_endpoint = local_srv.url(&lbuf),
+        .fallback_model = "m",
+    });
+    defer e.deinit();
+    try t.expectEqual(Provider.local, e.activeProvider());
+    var ebuf: [128]u8 = undefined;
+    try t.expectEqualStrings(local_srv.url(&lbuf), e.activeEndpoint(&ebuf));
+    const g = try e.submit(.ask, &msgs, 32, 0);
+    const u = try waitDone(e, g, 3000);
+    defer t.allocator.free(u.text);
+    try t.expect(u.failed == null);
+    try t.expectEqualStrings("ok", u.text);
+    try t.expectEqual(@as(u64, 1), e.requests);
+    try t.expectEqual(@as(u64, 1), e.local_requests);
+}
+
+test "engine: offline only when the fallback fails too" {
+    const srv = try mock.MockServer.start(t.allocator, &.{});
+    var buf: [64]u8 = undefined;
+    const dead = try t.allocator.dupe(u8, srv.url(&buf));
+    defer t.allocator.free(dead);
+    srv.deinit();
+    const e = try Engine.init(t.allocator, .{
+        .endpoint = "http://192.0.2.1:9/v1",
+        .model = "grok",
+        .timeout_ms = 300,
+        .fallback_endpoint = dead,
+        .fallback_model = "m",
+    });
+    defer e.deinit();
+    const g = try e.submit(.explain, &msgs, 32, 0);
+    const u = try waitDone(e, g, 5000);
+    t.allocator.free(u.text);
+    try t.expectEqual(@as(?openai.Error, error.Offline), u.failed);
+    try t.expectEqual(Status.offline, e.getStatus());
+}
+
+test "engine: a local endpoint never uses the fallback" {
+    const replies = [_]mock.Reply{.{ .status = 500, .content_type = "text/plain", .chunks = &.{"boom"} }};
+    const srv = try mock.MockServer.start(t.allocator, &replies);
+    defer srv.deinit();
+    var buf: [64]u8 = undefined;
+    const e = try Engine.init(t.allocator, .{ .endpoint = srv.url(&buf), .model = "m", .fallback_endpoint = "http://127.0.0.1:1/v1", .fallback_model = "x" });
+    defer e.deinit();
+    try t.expect(!hasFallback(e.opts));
+    const g = try e.submit(.explain, &msgs, 32, 0);
+    const u = try waitDone(e, g, 3000);
+    t.allocator.free(u.text);
+    try t.expect(u.failed != null);
+    try t.expectEqual(@as(u64, 0), e.local_requests);
 }
