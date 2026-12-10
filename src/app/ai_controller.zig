@@ -1262,3 +1262,46 @@ test "controller: the badge names the provider (Grok, or local when offline or k
     defer nf.deinit();
     try t.expectEqualStrings("AI: Grok", nf.statusLabel());
 }
+
+test "live: an unreachable Grok endpoint falls to the built-in model (DT_LIVE_MODEL=path)" {
+    const path = env_mod.get("DT_LIVE_MODEL") orelse return error.SkipZigTest;
+    if (!builtin_ai.cpuSupported()) return error.SkipZigTest;
+    builtin_ai.shared().configure(.{ .model = path, .auto_download = false });
+    const e = try Engine.init(t.allocator, .{
+        .endpoint = "https://api.x.ai/v1",
+        .model = "grok-4.7",
+        .api_key_env = "XAI_API_KEY",
+        .timeout_ms = 3000,
+        .builtin = builtinHook(),
+    });
+    defer e.deinit();
+    const messages = [_]openai.Message{
+        .{ .role = "system", .content = "Reply with one shell command and nothing else." },
+        .{ .role = "user", .content = "show disk usage of the current folder" },
+    };
+    const start = std.time.milliTimestamp();
+    const g = try e.submit(.ask, &messages, 48, 0);
+    var first_ms: i64 = -1;
+    var text: []u8 = &.{};
+    defer if (text.len > 0) t.allocator.free(text);
+    while (std.time.milliTimestamp() - start < 60_000) {
+        var fds = [_]io.PollFd{io.pollFd(e.wakeFd(), io.POLL.IN)};
+        _ = io.poll(&fds, 20);
+        if (try e.take(t.allocator)) |u| {
+            if (u.gen != g) {
+                t.allocator.free(u.text);
+                continue;
+            }
+            if (first_ms < 0 and u.text.len > 0) first_ms = std.time.milliTimestamp() - start;
+            if (text.len > 0) t.allocator.free(text);
+            text = u.text;
+            if (u.done) {
+                try t.expect(u.failed == null);
+                break;
+            }
+        }
+    }
+    std.debug.print("\nchain (Grok unreachable -> built-in): first text {d} ms, total {d} ms, provider {s}: {s}\n", .{ first_ms, std.time.milliTimestamp() - start, @tagName(e.served_by), text });
+    try t.expectEqual(engine_mod.Provider.builtin, e.served_by);
+    try t.expect(text.len > 0);
+}
