@@ -16,6 +16,7 @@ const share = @import("share.zig");
 const changelog = @import("changelog");
 const doctor = @import("ai/doctor.zig");
 const local_ai = @import("ai/local.zig");
+const builtin_ai = @import("ai/builtin.zig");
 const env_mod = @import("platform/env.zig");
 const henad = @import("ai/henad.zig");
 const henad_cli = @import("ai/henad_cli.zig");
@@ -169,7 +170,9 @@ pub fn main() !void {
     defer lua.deinit();
 
     if (cfg.ai_enabled) {
-        std.debug.print("[4/5] AI suggestions: {s} at {s}\n", .{ cfg.ai_model, cfg.ai_endpoint });
+        if (std.mem.eql(u8, cfg.ai_endpoint, "builtin")) {
+            std.debug.print("[4/5] AI suggestions: built-in model\n", .{});
+        } else std.debug.print("[4/5] AI suggestions: {s} at {s}\n", .{ cfg.ai_model, cfg.ai_endpoint });
     } else {
         std.debug.print("[4/5] AI suggestions disabled\n", .{});
     }
@@ -196,10 +199,12 @@ pub fn main() !void {
     try loop.run(&vulkan_renderer, &term, &lua);
 }
 
-/// `deathterminal --ai-setup`. Prints status and the next command. Does not
-/// write a config file and does not print ELEVENLABS_API_KEY. With
-/// --ai-setup (not --doctor) it then makes the local (offline) model work:
-/// installs Ollama if needed, starts it, pulls the model.
+/// `deathterminal --ai-setup` / `--doctor`. Prints status and the next
+/// command. Does not write a config file and does not print
+/// ELEVENLABS_API_KEY. With --ai-setup (not --doctor) it then makes offline
+/// AI work: downloads the built-in model (checksum-verified). With
+/// --ollama, or when the built-in model cannot run on this CPU, it also
+/// installs and starts Ollama and pulls its model.
 fn aiSetup(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var diags = config.Diagnostics.init(allocator);
     defer diags.deinit();
@@ -210,39 +215,113 @@ fn aiSetup(allocator: std.mem.Allocator, args: []const []const u8) u8 {
         return 1;
     };
     defer cfg.deinit();
-    const tags = doctor.tagsUrl(allocator, cfg.ai_endpoint) catch {
-        std.debug.print("config.ai.endpoint is not a URL: {s}\n", .{cfg.ai_endpoint});
-        return 1;
-    };
-    defer allocator.free(tags);
-    const got = doctor.httpGet(allocator, tags) catch doctor.GetResult{};
-    defer got.deinit(allocator);
-    const key = env_mod.get("ELEVENLABS_API_KEY");
     const out = std.io.getStdOut().writer();
-    doctor.writeReport(out, .{
-        .config_path = if (src) |s| s.path else null,
-        .config_errors = diags.hasErrors(),
-        .endpoint = cfg.ai_endpoint,
-        .model = cfg.ai_model,
-        .got = got,
-        .voice_key_set = key != null and key.?.len > 0,
-    }) catch return 1;
-    // The local server: the endpoint itself when it is local, else the offline fallback.
+    const key = env_mod.get("ELEVENLABS_API_KEY");
+    const is_builtin = std.mem.eql(u8, cfg.ai_endpoint, "builtin");
+    if (is_builtin) {
+        out.print("Config: {s}{s}\nAI endpoint: built-in model (no server).\nVoice: ELEVENLABS_API_KEY is {s}.\n", .{
+            if (src) |s| s.path else "(defaults)",
+            if (diags.hasErrors()) " (has errors)" else "",
+            if (key != null and key.?.len > 0) "set" else "not set",
+        }) catch {};
+    } else {
+        const tags = doctor.tagsUrl(allocator, cfg.ai_endpoint) catch {
+            std.debug.print("config.ai.endpoint is not a URL: {s}\n", .{cfg.ai_endpoint});
+            return 1;
+        };
+        defer allocator.free(tags);
+        const got = doctor.httpGet(allocator, tags) catch doctor.GetResult{};
+        defer got.deinit(allocator);
+        doctor.writeReport(out, .{
+            .config_path = if (src) |s| s.path else null,
+            .config_errors = diags.hasErrors(),
+            .endpoint = cfg.ai_endpoint,
+            .model = cfg.ai_model,
+            .got = got,
+            .voice_key_set = key != null and key.?.len > 0,
+        }) catch return 1;
+    }
+    // Built-in model.
+    const llm = builtin_ai.shared();
+    llm.configure(.{ .enabled = cfg.ai_builtin_enabled, .model = cfg.ai_builtin_model, .auto_download = cfg.ai_builtin_auto_download });
+    const avail = llm.availability();
+    var builtin_missing = false;
+    switch (avail) {
+        .ready => {
+            const path = builtin_ai.findModel(allocator, cfg.ai_builtin_model);
+            defer if (path) |pth| allocator.free(pth);
+            out.print("Built-in AI: {s}, ready ({s}). Works with no network.\n", .{ builtin_ai.model_name, path orelse "?" }) catch {};
+        },
+        .missing => {
+            builtin_missing = true;
+            if (cfg.ai_builtin_model.len > 0) {
+                out.print("Built-in AI: model file not found: {s} (config.ai.builtin.model).\n", .{cfg.ai_builtin_model}) catch {};
+            } else {
+                out.print("Built-in AI: {s} is not downloaded yet (about 470 MB, once).\n", .{builtin_ai.model_name}) catch {};
+            }
+        },
+        .unsupported => out.writeAll("Built-in AI: this CPU lacks AVX2/FMA; use Grok or Ollama instead.\n") catch {},
+        .disabled => out.writeAll("Built-in AI: off (config.ai.builtin.enabled = false).\n") catch {},
+    }
+    // The Ollama server: the endpoint itself when it is local, else the optional fallback.
     const primary_local = local_ai.isLocal(cfg.ai_endpoint);
     const local_ep = if (primary_local) cfg.ai_endpoint else cfg.ai_local_endpoint;
     const local_model = if (primary_local) cfg.ai_model else cfg.ai_local_model;
     if (!primary_local) {
         if (cfg.ai_local_fallback) {
-            out.print("Offline fallback: {s} on {s}.\n", .{ local_model, local_ep }) catch {};
+            out.print("Ollama fallback (optional): {s} on {s}.\n", .{ local_model, local_ep }) catch {};
         } else {
-            out.writeAll("Offline fallback: off (config.ai.offline.fallback = false).\n") catch {};
+            out.writeAll("Ollama fallback: off (config.ai.offline.fallback = false).\n") catch {};
         }
     }
     out.writeAll("Voice offline: ") catch {};
     out.writeAll(if (cfg.ai_voice_offline) "the system voice speaks when ElevenLabs is unreachable.\n" else "off.\n") catch {};
     if (hasFlag(args, "--doctor") and !hasFlag(args, "--ai-setup")) return 0;
-    if (!primary_local and !cfg.ai_local_fallback) return 0;
-    return setupLocalAi(allocator, out, local_ep, local_model, hasFlag(args, "--dry-run"));
+    const dry = hasFlag(args, "--dry-run");
+    var rc: u8 = 0;
+    if (builtin_missing and cfg.ai_builtin_model.len == 0) rc = downloadBuiltinModel(allocator, out, dry);
+    const want_ollama = hasFlag(args, "--ollama") or primary_local or avail == .unsupported or avail == .disabled;
+    if (!want_ollama) {
+        if (rc == 0 and !dry) out.writeAll("Offline AI is ready. (Ollama is optional: deathterminal --ai-setup --ollama)\n") catch {};
+        return rc;
+    }
+    if (!primary_local and !cfg.ai_local_fallback) return rc;
+    const r2 = setupLocalAi(allocator, out, local_ep, local_model, dry);
+    return if (rc != 0) rc else r2;
+}
+
+/// Fetches the built-in model into the user data folder, printing progress.
+fn downloadBuiltinModel(a: std.mem.Allocator, out: anytype, dry: bool) u8 {
+    const dest = builtin_ai.userModelPath(a) catch {
+        out.writeAll("Built-in AI: no data folder (HOME / LOCALAPPDATA unset).\n") catch {};
+        return 1;
+    };
+    defer a.free(dest);
+    if (dry) {
+        out.print("would download {s}\n  to {s}\n  and check SHA-256 {s}\n", .{ builtin_ai.model_url, dest, builtin_ai.model_sha256 }) catch {};
+        return 0;
+    }
+    out.print("Downloading {s} to {s}\n", .{ builtin_ai.model_name, dest }) catch {};
+    const P = struct {
+        var last_ms: i64 = 0;
+        fn progress(done: u64, total: u64) void {
+            const now = std.time.milliTimestamp();
+            if (done < total and now - last_ms < 250) return;
+            last_ms = now;
+            const mb = 1024 * 1024;
+            const pct = if (total > 0) done * 100 / total else 0;
+            std.debug.print("\r  {d} / {d} MB ({d}%)   ", .{ done / mb, total / mb, pct });
+        }
+    };
+    var d = builtin_ai.Download{};
+    d.fetch(a, builtin_ai.model_url, dest, builtin_ai.model_sha256, P.progress) catch |err| {
+        std.debug.print("\n", .{});
+        out.print("Download failed: {s}. Run deathterminal --ai-setup again to retry.\n", .{@errorName(err)}) catch {};
+        return 1;
+    };
+    std.debug.print("\n", .{});
+    out.writeAll("Checksum OK. The built-in model is installed; AI now works offline.\n") catch {};
+    return 0;
 }
 
 /// The install / start / pull part of --ai-setup. Child commands share the
@@ -621,10 +700,11 @@ fn printHelp() !void {
         \\    --no-plugins     Start without loading any plugin
         \\    --no-ai          Disable AI command suggestions
         \\    --no-voice       Do not speak AI answers. The key stays in ELEVENLABS_API_KEY, never in config
-        \\    --ai-setup       Set up offline AI: report, then install Ollama if needed, start it,
-        \\                     and pull the local model. --dry-run lists the steps only.
-        \\    --doctor         Only print whether config, Ollama, the model, and the voice key are
-        \\                     ready. No config file is required for either.
+        \\    --ai-setup       Set up offline AI: report, then download the built-in model (about
+        \\                     470 MB, checksum-verified) if it is not bundled. --ollama also installs
+        \\                     and starts Ollama (optional). --dry-run lists the steps only.
+        \\    --doctor         Only print whether config, the built-in model, Ollama, and the voice
+        \\                     key are ready. No config file is required for either.
         \\    --henad [question] Henad, the setup assistant. Offline on local Ollama (nothing leaves
         \\                     the machine) until you are online and /signin to your own Henad
         \\                     account; then the online Henad (henad.youneek.dev) guides the rest.

@@ -575,6 +575,8 @@ pub const Download = struct {
     err_buf: [128]u8 = undefined,
     err_len: usize = 0,
     thread: ?std.Thread = null,
+    /// A failed download is retried at most once a minute.
+    failed_at_ms: i64 = 0,
 
     /// 0..100, or null when no download is running.
     pub fn percent(self: *Download) ?u8 {
@@ -604,6 +606,7 @@ pub const Download = struct {
         @memcpy(self.err_buf[0..n], msg[0..n]);
         self.err_len = n;
         self.state = .failed;
+        self.failed_at_ms = std.time.milliTimestamp();
     }
 
     /// Start a background download to dest unless one is running or done.
@@ -611,6 +614,7 @@ pub const Download = struct {
         self.mu.lock();
         defer self.mu.unlock();
         if (self.state == .running or self.state == .done) return false;
+        if (self.state == .failed and std.time.milliTimestamp() - self.failed_at_ms < 60_000) return false;
         const a = std.heap.page_allocator;
         const job = Job.create(a, url, dest, sha256_hex) catch return false;
         self.state = .running;

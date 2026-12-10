@@ -120,8 +120,8 @@ config.ghost_run.ai_explain = true   -- plain-English note when config.ai is on
 
 -- AI command suggestions (docs/AI.md) --------------------------------------
 config.ai.enabled = true             -- --no-ai overrides
-config.ai.endpoint = "http://localhost:11434/v1"  -- any OpenAI-compatible API (Ollama by default)
-config.ai.model = "qwen2.5-coder:0.5b"
+config.ai.endpoint = "builtin"      -- the model built into the app; or any OpenAI-compatible API URL
+config.ai.model = "qwen2.5-coder:0.5b"  -- for an API endpoint (the built-in model is set below)
 config.ai.reasoning = ""             -- "" = low on api.x.ai, ignored elsewhere; or low | medium | high | xhigh
 config.ai.api_key_env = ""           -- NAME of an env var holding the key, e.g. "OPENAI_API_KEY" or "XAI_API_KEY"
 config.ai.timeout_ms = 5000          -- give up on a request after this long (x.ai waits at least 15s)
@@ -131,9 +131,20 @@ config.ai.timeout_ms = 5000          -- give up on a request after this long (x.
 -- config.ai.api_key_env = "XAI_API_KEY"
 -- config.ai.reasoning = "low"        -- ghost text; "high" or "xhigh" thinks longer
 -- config.ai.timeout_ms = 20000
--- Offline AI: when the endpoint above is a remote API that cannot be reached
--- (or its key variable is unset), the same features run on local Ollama.
--- "deathterminal --ai-setup" installs Ollama and pulls the model.
+-- Built-in AI: Qwen2.5-Coder 0.5B running inside the app (llama.cpp), no
+-- server and no network. Release packages bundle the model; otherwise it is
+-- downloaded once (about 470 MB) on first use or by "deathterminal --ai-setup".
+-- It also answers when a remote endpoint above is down or has no key.
+config.ai.builtin = {
+  enabled = true,
+  model = "",                        -- path to another GGUF file; "" = the bundled model
+  threads = 0,                       -- 0 = half the CPU cores, at most 8
+  context = 4096,                    -- tokens
+  idle_unload_s = 300,               -- free its memory after this long unused (0 = never)
+  auto_download = true,              -- fetch the model on first use when it is missing
+}
+-- Optional extra: when the endpoint is down and the built-in model can't run,
+-- use a local Ollama server. "deathterminal --ai-setup --ollama" sets it up.
 config.ai.offline = {
   fallback = true,                   -- use the local server when the endpoint is down
   endpoint = "http://127.0.0.1:11434/v1",  -- Ollama; llama.cpp's llama-server works too

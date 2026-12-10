@@ -59,6 +59,11 @@ pub const Field = struct {
 };
 
 fn checkEndpoint(s: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, s, "builtin")) return null;
+    return checkUrl(s);
+}
+
+fn checkUrl(s: []const u8) ?[]const u8 {
     const uri = std.Uri.parse(s) catch return "expected an http:// or https:// URL like \"http://localhost:11434/v1\"";
     if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https"))
         return "expected an http:// or https:// URL like \"http://localhost:11434/v1\"";
@@ -244,9 +249,16 @@ pub const schema = [_]Field{
     .{ .path = "ai.voice.offline", .kind = .boolean, .ref = ref(.boolean, "ai_voice_offline") },
     .{ .path = "ai.offline", .kind = .section },
     .{ .path = "ai.offline.fallback", .kind = .boolean, .ref = ref(.boolean, "ai_local_fallback") },
-    .{ .path = "ai.offline.endpoint", .kind = .string, .ref = ref(.string, "ai_local_endpoint"), .check = checkEndpoint },
+    .{ .path = "ai.offline.endpoint", .kind = .string, .ref = ref(.string, "ai_local_endpoint"), .check = checkUrl },
     .{ .path = "ai.offline.model", .kind = .string, .ref = ref(.string, "ai_local_model") },
     .{ .path = "ai.offline.autostart", .kind = .boolean, .ref = ref(.boolean, "ai_local_autostart") },
+    .{ .path = "ai.builtin", .kind = .section },
+    .{ .path = "ai.builtin.enabled", .kind = .boolean, .ref = ref(.boolean, "ai_builtin_enabled") },
+    .{ .path = "ai.builtin.model", .kind = .string, .ref = ref(.string, "ai_builtin_model") },
+    .{ .path = "ai.builtin.threads", .kind = .integer, .ref = ref(.u16, "ai_builtin_threads"), .min = 0, .max = 64 },
+    .{ .path = "ai.builtin.context", .kind = .integer, .ref = ref(.u32, "ai_builtin_context"), .min = 512, .max = 32768 },
+    .{ .path = "ai.builtin.idle_unload_s", .kind = .integer, .ref = ref(.u32, "ai_builtin_idle_s"), .min = 0, .max = 86400 },
+    .{ .path = "ai.builtin.auto_download", .kind = .boolean, .ref = ref(.boolean, "ai_builtin_auto_download") },
 
     .{ .path = "muscle_memory", .kind = .section },
     .{ .path = "muscle_memory.enabled", .kind = .boolean, .ref = ref(.boolean, "muscle_enabled") },
