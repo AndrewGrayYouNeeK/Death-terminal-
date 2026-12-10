@@ -70,6 +70,9 @@ struct HostListView: View {
                     Button { editing = SavedHost() } label: { Image(systemName: "plus") }
                         .accessibilityLabel("Add host")
                 }
+                ToolbarItem(placement: .topBarLeading) {
+                    AccountMenu()
+                }
             }
             .navigationDestination(for: UUID.self) { id in
                 if let s = sessions.sessions.first(where: { $0.id == id }) {

@@ -35,8 +35,10 @@ Limits:
   forwarding aren't built yet.
 
 Sign-in: the whole UI is wrapped in `AuthGate` (`DeathTerminal/App/AuthGate.swift`).
-For now it lets everyone straight through. The required email/password account
-screen goes in there.
+Until you log in or create an account (email and password, the same Supabase
+account as the desktop app), the app shows the sign-in screen. The session is
+kept in the Keychain and keeps working offline; the account menu on the Hosts
+tab shows the email and signs out. See ../docs/ACCOUNT.md.
 
 ## Layout
 

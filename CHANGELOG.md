@@ -16,6 +16,7 @@ New work stays under Unreleased. A date is the day that change landed on main. 0
 ### 2026-11-26
 
 - `deathterminal --nous` opens Nous, the setup assistant. Offline, it runs on local Ollama (models found automatically, nothing leaves the machine) and helps get Death Terminal connected. When the machine is online and you `/signin` with your own Nous account, the online Nous at nous.youneek.dev takes over for the other features. It falls back to offline when the service is unreachable or you're signed out. Suggested commands only run through `/run N` with confirmation, and destructive ones need `run it`. See docs/NOUS.md.
+- Account sign-in is required. On first launch the window shows a Death Terminal sign-in screen (log in, create account, forgot password) before any shell or SSH session starts. Sessions are kept in the macOS Keychain (a 0600 file elsewhere), refresh themselves, and keep working offline after the first sign-in. New `--login`, `--whoami` and `--sign-out` commands. The iPhone app's `AuthGate` now requires the same sign-in, with an account menu to sign out. See docs/ACCOUNT.md.
 
 ### 2026-11-13
 
