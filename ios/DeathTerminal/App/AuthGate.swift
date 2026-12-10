@@ -1,17 +1,18 @@
 // Sign-up / log-in screen in the Death Terminal look (black, glowing green).
-// Wrap the app's root view:  AuthGate { ContentView() }
+// The app's whole UI is wrapped in AuthGate (DeathTerminalApp.swift).
 
 import SwiftUI
 
 @MainActor
-public struct AuthGate<Content: View>: View {
+struct AuthGate<Content: View>: View {
     @StateObject private var auth = DTAuth()
     @Environment(\.scenePhase) private var phase
+    private var green: Color { Theme.green }
     private let content: () -> Content
 
-    public init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
+    init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
 
-    public var body: some View {
+    var body: some View {
         Group {
             if auth.isSignedIn {
                 content().environmentObject(auth)
@@ -36,16 +37,14 @@ struct DTLoginView: View {
     @State private var noteIsError = false
     @State private var busy = false
 
-    private let green = Color(red: 0.25, green: 1.0, blue: 0.45)
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             ScrollView {
                 VStack(spacing: 18) {
-                    // Add the glowing green skull logo (death-terminal-logo-full.png)
-                    // to the asset catalog as "DTLogo".
-                    Image("DTLogo").resizable().scaledToFit().frame(width: 120, height: 120)
+                    Image("Logo").resizable().scaledToFit().frame(width: 120, height: 120)
+                        .clipShape(RoundedRectangle(cornerRadius: 26))
                         .shadow(color: green.opacity(0.6), radius: 18)
                     Text("YouNeeK Death Terminal").font(.system(.title2, design: .monospaced).bold()).foregroundStyle(green)
                     Text("The terminal you'll never leave.").font(.system(.footnote, design: .monospaced)).foregroundStyle(green.opacity(0.7))
@@ -129,4 +128,25 @@ struct DTLoginView: View {
     }
 
     private func show(_ m: String, error: Bool) { note = m; noteIsError = error }
+}
+
+/// Toolbar menu for the signed-in account (shows the email, signs out).
+struct AccountMenu: View {
+    @EnvironmentObject private var auth: DTAuth
+
+    var body: some View {
+        Menu {
+            if let email = auth.session?.email, !email.isEmpty {
+                Text(email)
+            }
+            Button(role: .destructive) {
+                Task { await auth.signOut() }
+            } label: {
+                Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+        } label: {
+            Image(systemName: "person.crop.circle")
+        }
+        .accessibilityLabel("Account")
+    }
 }

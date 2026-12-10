@@ -53,3 +53,11 @@ zig build -Dsupabase-url=https://<ref>.supabase.co -Dsupabase-anon-key=<anon key
 ```
 
 `zig build -Dauth=false` builds without the sign-in gate (development only).
+
+## iPhone app
+
+The iPhone app uses the same accounts. Its whole UI sits behind `AuthGate`
+(`ios/DeathTerminal/App/AuthGate.swift`), which shows the sign-in / create
+account / forgot password screen until you are signed in. The session is
+kept in the iOS Keychain. The account menu (person icon, top left of the
+Hosts tab) shows your email and signs out.

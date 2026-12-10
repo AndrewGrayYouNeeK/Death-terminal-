@@ -32,6 +32,14 @@ fn makeYes(alloc: std.mem.Allocator, bytes: usize) ![]u8 {
     return out;
 }
 
+fn makeSeq(alloc: std.mem.Allocator, bytes: usize) ![]u8 {
+    // `seq 1 N` / short log lines: a few digits per line.
+    var out = try std.ArrayList(u8).initCapacity(alloc, bytes + 32);
+    var i: usize = 1;
+    while (out.items.len < bytes) : (i += 1) try out.writer().print("{d}\r\n", .{i});
+    return out.toOwnedSlice();
+}
+
 fn makeSgr(alloc: std.mem.Allocator, bytes: usize) ![]u8 {
     var out = try std.ArrayList(u8).initCapacity(alloc, bytes + 128);
     var i: usize = 0;
@@ -84,17 +92,21 @@ pub fn main() !void {
 
     // `zig build bench -- frames` skips the (slow) parser section.
     var frames_only = false;
+    var atlas_only = false;
     var args = try std.process.argsWithAllocator(alloc);
     defer args.deinit();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "frames")) frames_only = true;
+        if (std.mem.eql(u8, arg, "atlas")) atlas_only = true;
     }
+    if (atlas_only) return @import("bench_atlas.zig").run(alloc, out);
     const size: usize = if (frames_only) 0 else 32 * 1024 * 1024;
     try out.print("Cell = {d} bytes\n\n", .{@sizeOf(terminal.Cell)});
     try out.print("## Parser / emulator throughput (120x50, 10k scrollback, 64 KiB chunks)\n\n| workload | MiB | seconds | MiB/s |\n|---|---:|---:|---:|\n", .{});
     const gens = .{
         .{ "ascii text", makeAscii },
         .{ "yes (y\\r\\n)", makeYes },
+        .{ "seq (short lines)", makeSeq },
         .{ "SGR colours", makeSgr },
         .{ "UTF-8 / CJK / emoji", makeUtf8 },
         .{ "cursor moves (TUI)", makeCursor },
@@ -173,13 +185,13 @@ pub fn main() !void {
         var soft = try software.SoftwareRenderer.init(alloc, term.cols, term.rows, .{ .w = cell.w, .h = cell.h });
         defer soft.deinit();
         var timer = try Timer.start();
-        for (0..iters / 4) |_| soft.render(&fr, &fonts.atlas);
+        for (0..iters / 4) |_| soft.render(&fr, &fonts);
         try report(out, "software raster, full", timer.read(), iters / 4);
         timer.reset();
         for (0..iters) |i| {
             grid[(i % term.rows) * term.cols].char = @intCast('a' + i % 26);
             try fr.build(&fonts, grid, term.rows, term.cols, term.cursor_row, term.cursor_col, view);
-            soft.renderDamage(&fr, &fonts.atlas);
+            soft.renderDamage(&fr, &fonts);
         }
         try report(out, "software raster, 1 dirty row (incl. build)", timer.read(), iters);
     }
@@ -205,18 +217,60 @@ pub fn main() !void {
     // ---- reflow
     try out.print("\n## Reflow on resize (10k lines of scrollback)\n\n| step | time |\n|---|---:|\n", .{});
     {
-        var t2 = try terminal.Terminal.initBuffer(alloc, 50, 120, 10_000);
+        var t2 = try reflowTerm(alloc, 120);
         defer t2.deinit();
-        const data = try makeAscii(alloc, 2 * 1024 * 1024);
-        defer alloc.free(data);
-        try t2.processOutput(data);
         var timer = try Timer.start();
         try t2.resize(50, 80);
         const a = timer.lap();
         try t2.resize(50, 120);
         const b = timer.read();
-        try out.print("| 120 → 80 cols | {d:.1} ms |\n| 80 → 120 cols | {d:.1} ms |\n", .{ ms(a), ms(b) });
+        try out.print("| full reflow 120 → 80 cols | {d:.1} ms |\n| full reflow 80 → 120 cols | {d:.1} ms |\n", .{ ms(a), ms(b) });
     }
+    // A window drag: one resize per column, as the GUI sees it.
+    for ([_][2]u16{ .{ 120, 80 }, .{ 80, 120 } }) |d| {
+        var live = try reflowTerm(alloc, d[0]);
+        defer live.deinit();
+        var full = try reflowTerm(alloc, d[0]);
+        defer full.deinit();
+        var worst_live: u64 = 0;
+        var sum_live: u64 = 0;
+        var worst_full: u64 = 0;
+        var sum_full: u64 = 0;
+        var steps: u64 = 0;
+        var c = d[0];
+        var timer = try Timer.start();
+        while (c != d[1]) : (steps += 1) {
+            c = if (d[1] < c) c - 1 else c + 1;
+            timer.reset();
+            try live.resizeLive(50, c);
+            const lt = timer.read();
+            timer.reset();
+            try full.resize(50, c);
+            const ft = timer.read();
+            sum_live += lt;
+            worst_live = @max(worst_live, lt);
+            sum_full += ft;
+            worst_full = @max(worst_full, ft);
+        }
+        timer.reset();
+        try live.finishReflow();
+        const fin = timer.read();
+        try out.print("| drag {d} → {d}, per step, full reflow every step: avg / worst | {d:.1} / {d:.1} ms |\n", .{ d[0], d[1], ms(sum_full / steps), ms(worst_full) });
+        try out.print("| drag {d} → {d}, per step, live (screen + newest {d} lines): avg / worst | {d:.2} / {d:.2} ms |\n", .{ d[0], d[1], terminal.Terminal.live_tail_lines, ms(sum_live / steps), ms(worst_live) });
+        try out.print("| drag {d} → {d}, deferred rest-of-history reflow (once, 120 ms after the drag) | {d:.1} ms |\n", .{ d[0], d[1], ms(fin) });
+    }
+}
+
+/// 120-column terminal with 10k lines of ~105-column ASCII history, then
+/// reflowed to `cols`.
+fn reflowTerm(alloc: std.mem.Allocator, cols: u16) !terminal.Terminal {
+    var t = try terminal.Terminal.initBuffer(alloc, 50, 120, 10_000);
+    errdefer t.deinit();
+    const data = try makeAscii(alloc, 2 * 1024 * 1024);
+    defer alloc.free(data);
+    try t.processOutput(data);
+    if (cols != 120) try t.resize(50, cols);
+    return t;
 }
 
 fn ms(ns: u64) f64 {

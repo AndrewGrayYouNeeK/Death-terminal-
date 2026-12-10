@@ -79,7 +79,7 @@ The last zoom (`font.size`) and theme chosen in the window are written to `$XDG_
 | `cursor.shape` | `"block"` | `block`, `underline`, `bar`. Programs can still change it with DECSCUSR. `CSI 0 q` returns to this shape |
 | `render.present_mode` | `"fifo"` | `fifo` (vsync), `mailbox`, `immediate`, `fifo_relaxed`. `"vsync"` is an alias for `fifo` |
 | `render.max_fps` | `120` | Redraw cap while output streams. `0` leaves the limit to the present mode |
-| `render.read_budget_kb` | `1024` | PTY bytes parsed per batch, 16–65536 |
+| `render.read_budget_kb` | `1024` | Most PTY bytes parsed per lock hold by a pane's reader thread, 16–65536 |
 | `scrollback.lines` | `10000` | History length (**restart**) |
 | `scrollback.scrollbar` | `true` | Show a thumb while scrolled back |
 | `scrollback.wheel_lines` | `3` | Lines per wheel notch, 1–100 |

@@ -38,7 +38,7 @@ public final class DTAuth: ObservableObject {
     @Published public private(set) var session: DTSession?
 
     public init() {
-        session = Keychain.load()
+        session = DTAccountKeychain.load()
     }
 
     public var isSignedIn: Bool { session != nil }
@@ -131,12 +131,12 @@ public final class DTAuth: ObservableObject {
 
     private func store(_ s: DTSession?) {
         session = s
-        if let s { Keychain.save(s) } else { Keychain.clear() }
+        if let s { DTAccountKeychain.save(s) } else { DTAccountKeychain.clear() }
     }
 }
 
 /// The session in the iOS Keychain (this device only, after first unlock).
-enum Keychain {
+enum DTAccountKeychain {
     static let service = "com.github.andrewgrayyouneek.deathterminal.auth"
     static let account = "session"
 

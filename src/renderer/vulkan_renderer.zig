@@ -5,7 +5,7 @@ const gpu_present = @import("gpu_present.zig");
 pub const PresentMode = gpu_present.PresentMode;
 const text_pipeline = @import("text_pipeline.zig");
 const frame_mod = @import("frame.zig");
-const Atlas = @import("../font/atlas.zig").Atlas;
+const Fonts = @import("../font/fonts.zig").Fonts;
 const Cell = @import("../terminal/terminal.zig").Cell;
 
 const Loader = loader_mod.Loader;
@@ -429,7 +429,7 @@ pub const VulkanRenderer = struct {
 
     pub fn detachPresent(self: *VulkanRenderer) void {
         if (self.presentHandles()) |h| {
-            if (self.text.enabled or self.text.atlas_image != null) self.text.deinit(h);
+            if (self.text.enabled or self.text.gray.image != null) self.text.deinit(h);
             if (self.gpu.enabled or self.gpu.surface != null) self.gpu.deinit(h);
         }
     }
@@ -456,16 +456,16 @@ pub const VulkanRenderer = struct {
     /// MAX_FRAMES_IN_FLIGHT frames behind. `.unavailable` means the caller
     /// must fall back to the CPU path; `.skipped` means try again later
     /// (swapchain being recreated).
-    pub fn presentFrame(self: *VulkanRenderer, fr: *const frame_mod.Frame, atlas: *Atlas) PresentResult {
+    pub fn presentFrame(self: *VulkanRenderer, fr: *const frame_mod.Frame, fonts: *Fonts) PresentResult {
         if (!self.text.enabled or !self.gpu.enabled) return .unavailable;
         const h = self.presentHandles() orelse return .unavailable;
         if (self.gpu.needs_recreate) {
             self.resize(self.win_w, self.win_h) catch return .skipped;
             if (self.gpu.needs_recreate) return .skipped;
         }
-        if (self.text.needsIdle(fr, atlas)) {
+        if (self.text.needsIdle(fr, fonts)) {
             self.gpu.waitIdle(h);
-            self.text.prepare(h, fr, atlas) catch |err| {
+            self.text.prepare(h, fr, fonts) catch |err| {
                 std.debug.print("    → GPU text resources failed ({s}); using CPU path\n", .{@errorName(err)});
                 return .unavailable;
             };
@@ -477,7 +477,7 @@ pub const VulkanRenderer = struct {
         };
         // Once begun the frame must be submitted, or its fence never
         // signals again; recording errors still end and submit.
-        self.text.recordAtlasUpload(h, f.slot, f.cmd, atlas) catch |err| {
+        self.text.recordAtlasUpload(h, f.slot, f.cmd, fonts) catch |err| {
             std.debug.print("    → atlas upload failed ({s})\n", .{@errorName(err)});
         };
         self.text.recordFrame(f.slot, f.cmd, f.image, fr.clear) catch |err| {
@@ -533,8 +533,12 @@ pub const VulkanRenderer = struct {
         if (!self.initialized) return error.NotInitialized;
         if (!self.gpu.enabled) return;
         const h = self.presentHandles() orelse return;
+        // Same size and a healthy swapchain: nothing to rebuild (a resize
+        // event can repeat the current size, e.g. at the end of a drag).
+        if (!self.gpu.needs_recreate and self.gpu.swapchain != null and width == self.win_w and height == self.win_h) return;
         self.win_w = width;
         self.win_h = height;
+        // Waits on the in-flight frame fences only (no vkDeviceWaitIdle).
         self.gpu.waitIdle(h);
         self.text.unbindSwapchain(h);
         self.gpu.recreate(h, width, height) catch |err| {

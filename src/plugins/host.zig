@@ -850,6 +850,9 @@ pub const Host = struct {
     }
 
     /// Milliseconds until the next timer or job deadline (null = none).
+    /// Milliseconds from `now_ms` until the next timer or job deadline
+    /// (0 when one is already due), or null when there is none. This is a
+    /// delay, not a timestamp: the GUI passes it straight to poll().
     pub fn nextDeadline(self: *const Host, now_ms: i64) ?i64 {
         var best: ?i64 = null;
         for (self.timers.items) |t| best = @min(best orelse t.due_ms, t.due_ms);
