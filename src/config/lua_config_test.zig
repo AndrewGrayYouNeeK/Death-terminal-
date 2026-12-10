@@ -340,7 +340,7 @@ test "lua config: ai options are validated" {
     try t.expect(d.contains("looks like an API key"));
     try t.expect(d.contains("key chord"));
     // Rejected values keep the defaults; valid ones apply.
-    try t.expectEqualStrings("http://localhost:11434/v1", cfg.ai_endpoint);
+    try t.expectEqualStrings("builtin", cfg.ai_endpoint);
     try t.expectEqualStrings("", cfg.ai_api_key_env);
     try t.expectEqualStrings("llama3.2:1b", cfg.ai_model);
     try t.expectEqual(@as(u32, 150), cfg.ai_debounce_ms);
@@ -604,4 +604,19 @@ test "lua config: share.relay accepts off, a wss url, or host:port" {
     defer bad.deinit();
     try t.expect(d.contains("share.relay"));
     try t.expect(d.contains("wss://"));
+}
+
+test "lua config: built-in AI options" {
+    var diags = config.Diagnostics.init(t.allocator);
+    defer diags.deinit();
+    var cfg = loadStr("config.ai.endpoint = \"builtin\"\nconfig.ai.builtin = { enabled = false, model = \"/m.gguf\", threads = 3, context = 2048, idle_unload_s = 0, auto_download = false }\n", &diags);
+    defer cfg.deinit();
+    try t.expect(!diags.hasErrors());
+    try t.expectEqualStrings("builtin", cfg.ai_endpoint);
+    try t.expect(!cfg.ai_builtin_enabled);
+    try t.expectEqualStrings("/m.gguf", cfg.ai_builtin_model);
+    try t.expectEqual(@as(u16, 3), cfg.ai_builtin_threads);
+    try t.expectEqual(@as(u32, 2048), cfg.ai_builtin_context);
+    try t.expectEqual(@as(u32, 0), cfg.ai_builtin_idle_s);
+    try t.expect(!cfg.ai_builtin_auto_download);
 }
