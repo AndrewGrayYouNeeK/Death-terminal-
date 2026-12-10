@@ -129,6 +129,7 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
 
     const speaker = try voice_mod.Speaker.create(a, cfg.ai_voice_enabled, cfg.ai_voice_id, cfg.ai_voice_model);
     defer speaker.destroy();
+    speaker.setOffline(cfg.ai_voice_offline);
 
     var gui = Gui{
         .loop = loop,
@@ -1985,6 +1986,7 @@ const Gui = struct {
         el.installBindings(next);
         self.travel.apply(next);
         self.voice.apply(next.ai_voice_enabled, next.ai_voice_id, next.ai_voice_model);
+        self.voice.setOffline(next.ai_voice_offline);
         if (old.status_bar != next.status_bar) try self.setStatusBar(next.status_bar);
         self.frame.invalidate();
         self.share.configure(next);

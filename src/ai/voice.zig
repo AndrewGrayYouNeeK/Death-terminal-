@@ -2,6 +2,13 @@
 //! never come through here. The API key is read from ELEVENLABS_API_KEY at
 //! request time and is not stored, logged, or written into the URL or body.
 //!
+//! Offline: when ElevenLabs cannot be reached (and ai.voice.offline is on)
+//! the answer is spoken by the system voice instead: "say" on macOS,
+//! System.Speech (SAPI) on Windows, espeak-ng / espeak / festival on Linux.
+//! The text goes through a temp file, never a shell or the command line.
+//! After a failure ElevenLabs is skipped for a minute so speech starts at
+//! once. Mute and Esc stop the system voice the same way as the player.
+//!
 //! Tests pass a fake HTTP function. Nothing in this file dials ElevenLabs
 //! unless `fetchMpeg` is called, and the unit tests do not call it.
 
@@ -109,6 +116,16 @@ pub const Speaker = struct {
     voice_id: []u8,
     model: []u8,
     hinted: bool = false,
+    /// Speak with the system voice when ElevenLabs is unreachable.
+    offline: bool = true,
+    /// Skip ElevenLabs until this time after a failure (worker thread only).
+    eleven_retry_at_ms: i64 = 0,
+    /// Tests: the key variable name and the HTTP function.
+    key_var: []const u8 = key_env,
+    fetch: Fetch = fetchMpeg,
+    /// Tests: called instead of running a system voice.
+    local_hook: ?*const fn (ctx: *anyopaque, text: []const u8) void = null,
+    local_ctx: ?*anyopaque = null,
     hint_kind: u8 = 0,
     gen: u64 = 0,
     pending: ?[]u8 = null,
@@ -165,6 +182,13 @@ pub const Speaker = struct {
         if (was and !enabled) self.stop();
     }
 
+    /// Turn the system-voice fallback on or off (config reload).
+    pub fn setOffline(self: *Speaker, on: bool) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.offline = on;
+    }
+
     /// Queue `text`. A newer call or `stop` drops anything still in flight.
     pub fn speak(self: *Speaker, text: []const u8) void {
         if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
@@ -172,7 +196,7 @@ pub const Speaker = struct {
         const on = self.enabled and !self.muted and self.thread != null;
         self.mu.unlock();
         if (!on) return;
-        const key = env_mod.get(key_env) orelse {
+        const key = env_mod.get(self.key_var) orelse {
             self.hintOnce(1);
             return;
         };
@@ -222,6 +246,7 @@ pub const Speaker = struct {
         return switch (kind) {
             1 => "Voice needs ELEVENLABS_API_KEY",
             2 => "Voice is offline",
+            3 => "Voice offline: using the system voice",
             else => null,
         };
     }
@@ -260,7 +285,7 @@ fn worker(self: *Speaker) void {
         const spoken = prepareSpeech(self.a, job.text) catch continue;
         defer self.a.free(spoken);
         if (spoken.len == 0 or job.gen != self.generation()) continue;
-        const key_slice = env_mod.get(key_env) orelse {
+        const key_slice = env_mod.get(self.key_var) orelse {
             self.hintOnce(1);
             continue;
         };
@@ -273,15 +298,82 @@ fn worker(self: *Speaker) void {
         const ids = self.snapshot();
         defer self.a.free(ids.id);
         defer self.a.free(ids.model);
+        self.mu.lock();
+        const offline_ok = self.offline;
+        self.mu.unlock();
+        if (offline_ok and std.time.milliTimestamp() < self.eleven_retry_at_ms) {
+            speakLocal(self, job.gen, spoken);
+            continue;
+        }
         var dummy: u8 = 0;
-        const audio = perform(self.a, ids.id, ids.model, spoken, key, &dummy, fetchMpeg) catch {
-            self.hintOnce(2);
+        const audio = perform(self.a, ids.id, ids.model, spoken, key, &dummy, self.fetch) catch {
+            if (!offline_ok) {
+                self.hintOnce(2);
+                continue;
+            }
+            self.eleven_retry_at_ms = std.time.milliTimestamp() + eleven_backoff_ms;
+            self.hintOnce(3);
+            speakLocal(self, job.gen, spoken);
             continue;
         };
         defer self.a.free(audio);
         if (job.gen != self.generation() or audio.len == 0) continue;
         play(self, job.gen, audio) catch {};
     }
+}
+
+const eleven_backoff_ms = 60_000;
+
+/// Speak text with the system voice. Best effort: no voice found = silence.
+fn speakLocal(self: *Speaker, gen: u64, text: []const u8) void {
+    if (self.generation() != gen) return;
+    if (self.local_hook) |h| {
+        h(self.local_ctx.?, text);
+        return;
+    }
+    const path = tempPathExt(self.a, gen, "txt") catch return;
+    defer self.a.free(path);
+    {
+        const file = std.fs.createFileAbsolute(path, .{ .truncate = true }) catch return;
+        defer file.close();
+        file.writeAll(text) catch return;
+    }
+    defer std.fs.deleteFileAbsolute(path) catch {};
+    if (builtin.os.tag == .windows) {
+        const script = sapiScript(self.a, path) catch return;
+        defer self.a.free(script);
+        const argv = [_][]const u8{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script };
+        _ = runOne(self, gen, &argv);
+        return;
+    }
+    var sets: [3][3][]const u8 = undefined;
+    for (localVoiceArgv(builtin.os.tag, path, &sets)) |*argv| {
+        if (self.generation() != gen) return;
+        if (runOne(self, gen, argv)) return;
+    }
+}
+
+/// System voice commands to try, in order, for a text file (POSIX).
+pub fn localVoiceArgv(os: std.Target.Os.Tag, path: []const u8, buf: *[3][3][]const u8) [][3][]const u8 {
+    if (os == .macos) {
+        buf[0] = .{ "say", "-f", path };
+        return buf[0..1];
+    }
+    buf[0] = .{ "espeak-ng", "-f", path };
+    buf[1] = .{ "espeak", "-f", path };
+    buf[2] = .{ "festival", "--tts", path };
+    return buf[0..3];
+}
+
+/// PowerShell that reads the text file and speaks it with SAPI.
+fn sapiScript(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    var quoted = std.ArrayList(u8).init(a);
+    defer quoted.deinit();
+    for (path) |c| {
+        if (c == '\'') try quoted.append('\'');
+        try quoted.append(c);
+    }
+    return std.fmt.allocPrint(a, "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak([IO.File]::ReadAllText('{s}'))", .{quoted.items});
 }
 
 fn take(self: *Speaker) ?Job {
@@ -352,12 +444,16 @@ fn runOne(self: *Speaker, gen: u64, argv: []const []const u8) bool {
 }
 
 fn tempPath(a: std.mem.Allocator, gen: u64) ![]u8 {
+    return tempPathExt(a, gen, "mp3");
+}
+
+fn tempPathExt(a: std.mem.Allocator, gen: u64, ext: []const u8) ![]u8 {
     if (builtin.os.tag == .windows) {
         const base = env_mod.get("TEMP") orelse env_mod.get("TMP") orelse ".";
-        return std.fmt.allocPrint(a, "{s}\\dt-voice-{d}.mp3", .{ base, gen });
+        return std.fmt.allocPrint(a, "{s}\\dt-voice-{d}.{s}", .{ base, gen, ext });
     }
     const base = env_mod.get("TMPDIR") orelse "/tmp";
-    return std.fmt.allocPrint(a, "{s}/dt-voice-{d}.mp3", .{ base, gen });
+    return std.fmt.allocPrint(a, "{s}/dt-voice-{d}.{s}", .{ std.mem.trimRight(u8, base, "/"), gen, ext });
 }
 
 fn windowsScript(a: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -540,4 +636,74 @@ test "voice: request builder targets Andrew's voice and leaves the key out" {
     const audio = try perform(t.allocator, default_voice_id, default_model, "Hello there.", "test-key-not-real", &dummy, Mock.fetch);
     defer t.allocator.free(audio);
     try t.expectEqualStrings("ID3fake", audio);
+}
+
+test "voice: system voice commands per platform" {
+    var buf: [3][3][]const u8 = undefined;
+    const mac = localVoiceArgv(.macos, "/tmp/x.txt", &buf);
+    try t.expectEqual(@as(usize, 1), mac.len);
+    try t.expectEqualStrings("say", mac[0][0]);
+    try t.expectEqualStrings("-f", mac[0][1]);
+    try t.expectEqualStrings("/tmp/x.txt", mac[0][2]);
+    const lin = localVoiceArgv(.linux, "/tmp/y.txt", &buf);
+    try t.expectEqual(@as(usize, 3), lin.len);
+    try t.expectEqualStrings("espeak-ng", lin[0][0]);
+    try t.expectEqualStrings("festival", lin[2][0]);
+    const ps = try sapiScript(t.allocator, "C:\\Users\\O'Neil\\dt-voice-1.txt");
+    defer t.allocator.free(ps);
+    try t.expect(std.mem.indexOf(u8, ps, "System.Speech") != null);
+    try t.expect(std.mem.indexOf(u8, ps, "O''Neil") != null);
+}
+
+test "voice: ElevenLabs unreachable falls back to the system voice, mute silences it" {
+    const Rec = struct {
+        mu: std.Thread.Mutex = .{},
+        spoken: std.ArrayList([]u8),
+        fn hook(ctx: *anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mu.lock();
+            defer self.mu.unlock();
+            self.spoken.append(self.spoken.allocator.dupe(u8, text) catch return) catch {};
+        }
+        fn count(self: *@This()) usize {
+            self.mu.lock();
+            defer self.mu.unlock();
+            return self.spoken.items.len;
+        }
+        fn failFetch(ctx: *anyopaque, a: std.mem.Allocator, url: []const u8, api_key: []const u8, body: []const u8) ![]u8 {
+            _ = .{ ctx, a, url, api_key, body };
+            return error.Offline;
+        }
+    };
+    var rec = Rec{ .spoken = std.ArrayList([]u8).init(t.allocator) };
+    defer {
+        for (rec.spoken.items) |x| t.allocator.free(x);
+        rec.spoken.deinit();
+    }
+    const sp = try Speaker.create(t.allocator, true, default_voice_id, default_model);
+    defer sp.destroy();
+    sp.mu.lock();
+    // HOME (SystemRoot on Windows) stands in for a set key variable.
+    sp.key_var = if (builtin.os.tag == .windows) "SystemRoot" else "HOME";
+    sp.fetch = Rec.failFetch;
+    sp.local_hook = Rec.hook;
+    sp.local_ctx = &rec;
+    sp.mu.unlock();
+    sp.speak("The build failed because make is missing.");
+    var waited: usize = 0;
+    while (rec.count() < 1 and waited < 300) : (waited += 1) std.time.sleep(10 * std.time.ns_per_ms);
+    try t.expectEqual(@as(usize, 1), rec.count());
+    try t.expect(std.mem.indexOf(u8, rec.spoken.items[0], "make is missing") != null);
+    try t.expectEqualStrings("Voice offline: using the system voice", sp.takeHint().?);
+    // Muted: nothing more is spoken.
+    try t.expectEqual(Toggle.muted, sp.toggle());
+    sp.speak("Second answer.");
+    std.time.sleep(100 * std.time.ns_per_ms);
+    try t.expectEqual(@as(usize, 1), rec.count());
+    // Unmuted with the fallback off: silent, no system voice.
+    _ = sp.toggle();
+    sp.setOffline(false);
+    sp.speak("Third answer.");
+    std.time.sleep(150 * std.time.ns_per_ms);
+    try t.expectEqual(@as(usize, 1), rec.count());
 }

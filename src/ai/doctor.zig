@@ -118,7 +118,7 @@ pub fn writeReport(w: anytype, r: Report) !void {
     switch (state) {
         .ollama_down => {
             try w.print("Ollama: not running ({s}).\n", .{r.endpoint});
-            try w.print("Next: ollama pull {s}\n", .{r.model});
+            try w.print("Next: deathterminal --ai-setup (installs or starts Ollama, then runs: ollama pull {s})\n", .{r.model});
         },
         .model_missing => {
             try w.writeAll("Ollama: running.\n");

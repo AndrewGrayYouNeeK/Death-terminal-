@@ -15,6 +15,7 @@ const spawn = @import("app/spawn.zig");
 const share = @import("share.zig");
 const changelog = @import("changelog");
 const doctor = @import("ai/doctor.zig");
+const local_ai = @import("ai/local.zig");
 const env_mod = @import("platform/env.zig");
 const henad = @import("ai/henad.zig");
 const henad_cli = @import("ai/henad_cli.zig");
@@ -196,7 +197,9 @@ pub fn main() !void {
 }
 
 /// `deathterminal --ai-setup`. Prints status and the next command. Does not
-/// write a config file and does not print ELEVENLABS_API_KEY.
+/// write a config file and does not print ELEVENLABS_API_KEY. With
+/// --ai-setup (not --doctor) it then makes the local (offline) model work:
+/// installs Ollama if needed, starts it, pulls the model.
 fn aiSetup(allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var diags = config.Diagnostics.init(allocator);
     defer diags.deinit();
@@ -224,7 +227,110 @@ fn aiSetup(allocator: std.mem.Allocator, args: []const []const u8) u8 {
         .got = got,
         .voice_key_set = key != null and key.?.len > 0,
     }) catch return 1;
+    // The local server: the endpoint itself when it is local, else the offline fallback.
+    const primary_local = local_ai.isLocal(cfg.ai_endpoint);
+    const local_ep = if (primary_local) cfg.ai_endpoint else cfg.ai_local_endpoint;
+    const local_model = if (primary_local) cfg.ai_model else cfg.ai_local_model;
+    if (!primary_local) {
+        if (cfg.ai_local_fallback) {
+            out.print("Offline fallback: {s} on {s}.\n", .{ local_model, local_ep }) catch {};
+        } else {
+            out.writeAll("Offline fallback: off (config.ai.offline.fallback = false).\n") catch {};
+        }
+    }
+    out.writeAll("Voice offline: ") catch {};
+    out.writeAll(if (cfg.ai_voice_offline) "the system voice speaks when ElevenLabs is unreachable.\n" else "off.\n") catch {};
+    if (hasFlag(args, "--doctor") and !hasFlag(args, "--ai-setup")) return 0;
+    if (!primary_local and !cfg.ai_local_fallback) return 0;
+    return setupLocalAi(allocator, out, local_ep, local_model, hasFlag(args, "--dry-run"));
+}
+
+/// The install / start / pull part of --ai-setup. Child commands share the
+/// terminal so their progress (and any sudo prompt) shows.
+fn setupLocalAi(a: std.mem.Allocator, out: anytype, endpoint: []const u8, model: []const u8, dry: bool) u8 {
+    const tags = doctor.tagsUrl(a, endpoint) catch return 1;
+    defer a.free(tags);
+    const got = doctor.httpGet(a, tags) catch doctor.GetResult{};
+    defer got.deinit(a);
+    var ollama = local_ai.findOllama(a);
+    defer if (ollama) |p| a.free(p);
+    if (got.status != 0 and got.status != 200) {
+        out.print("\nA local server answers at {s}, and it is not Ollama. Using it as is.\n", .{endpoint}) catch {};
+        return 0;
+    }
+    const brew = local_ai.findOnPath(a, "brew");
+    defer if (brew) |p| a.free(p);
+    const winget = local_ai.findOnPath(a, "winget");
+    defer if (winget) |p| a.free(p);
+    const curl = local_ai.findOnPath(a, "curl");
+    defer if (curl) |p| a.free(p);
+    var buf: [4]local_ai.Action = undefined;
+    const steps = local_ai.plan(.{
+        .server_up = got.status == 200,
+        .model_present = doctor.classify(endpoint, model, got) == .ready,
+        .have_ollama = ollama != null,
+        .have_brew = brew != null,
+        .have_winget = winget != null,
+        .have_curl = curl != null,
+    }, &buf);
+    if (steps.len == 0) {
+        out.print("\nOffline AI is ready: {s} on {s}.\n", .{ model, endpoint }) catch {};
+        return 0;
+    }
+    out.print("\nSetting up offline AI ({s}):\n", .{model}) catch {};
+    for (steps, 1..) |s, i| out.print("  {d}. {s}\n", .{ i, s.describe() }) catch {};
+    if (dry) {
+        out.writeAll("Dry run: nothing changed.\n") catch {};
+        return 0;
+    }
+    for (steps) |s| {
+        out.print("\n> {s}\n", .{s.describe()}) catch {};
+        switch (s) {
+            .install_manual => return 1,
+            .install_brew, .install_mac_app, .install_linux, .install_winget => {
+                if (!runInherit(a, local_ai.installArgv(s).?)) {
+                    out.writeAll("That step failed. Install Ollama from https://ollama.com/download, then run deathterminal --ai-setup again.\n") catch {};
+                    return 1;
+                }
+                if (ollama) |p| a.free(p);
+                ollama = local_ai.findOllama(a);
+                if (ollama == null) {
+                    out.writeAll("Ollama installed, but its command was not found. Open a new terminal and run deathterminal --ai-setup again.\n") catch {};
+                    return 1;
+                }
+            },
+            .start_server => {
+                if (local_ai.reachable(endpoint, 500)) continue;
+                const exe = ollama orelse return 1;
+                if (!local_ai.startServe(a, exe) or !local_ai.waitUp(endpoint, 20_000, {}, null)) {
+                    out.writeAll("Ollama did not start. Open the Ollama app (or run: ollama serve), then run deathterminal --ai-setup again.\n") catch {};
+                    return 1;
+                }
+                out.writeAll("Ollama is running.\n") catch {};
+            },
+            .pull_model => {
+                const exe = ollama orelse {
+                    out.print("Pull the model with: ollama pull {s}\n", .{model}) catch {};
+                    return 1;
+                };
+                if (!runInherit(a, &.{ exe, "pull", model })) {
+                    out.print("The download failed. Check the connection and run: ollama pull {s}\n", .{model}) catch {};
+                    return 1;
+                }
+            },
+        }
+    }
+    out.print("\nOffline AI is ready: {s} on {s}. It needs no internet from now on.\nNext: deathterminal --gui\n", .{ model, endpoint }) catch {};
     return 0;
+}
+
+fn runInherit(a: std.mem.Allocator, argv: []const []const u8) bool {
+    var child = std.process.Child.init(argv, a);
+    const term = child.spawnAndWait() catch return false;
+    return switch (term) {
+        .Exited => |c| c == 0,
+        else => false,
+    };
 }
 
 /// `deathterminal --henad [question]`: the Henad setup assistant. Offline
@@ -515,8 +621,10 @@ fn printHelp() !void {
         \\    --no-plugins     Start without loading any plugin
         \\    --no-ai          Disable AI command suggestions
         \\    --no-voice       Do not speak AI answers. The key stays in ELEVENLABS_API_KEY, never in config
-        \\    --ai-setup       Print whether config, Ollama, the model, and the voice key are ready.
-        \\                     --doctor is the same command. No config file is required.
+        \\    --ai-setup       Set up offline AI: report, then install Ollama if needed, start it,
+        \\                     and pull the local model. --dry-run lists the steps only.
+        \\    --doctor         Only print whether config, Ollama, the model, and the voice key are
+        \\                     ready. No config file is required for either.
         \\    --henad [question] Henad, the setup assistant. Offline on local Ollama (nothing leaves
         \\                     the machine) until you are online and /signin to your own Henad
         \\                     account; then the online Henad (henad.youneek.dev) guides the rest.
@@ -630,6 +738,7 @@ test {
     _ = @import("ai/engine.zig");
     _ = @import("ai/voice.zig");
     _ = @import("ai/doctor.zig");
+    _ = @import("ai/local.zig");
     _ = @import("ai/henad.zig");
     _ = @import("ai/henad_cli.zig");
     _ = @import("app/ai_controller.zig");

@@ -182,7 +182,7 @@ pub fn systemPrompt(a: std.mem.Allocator, report: []const u8) ![]u8 {
         \\You run on the user's own computer through local Ollama. Nothing they type leaves the machine.
         \\Your job: get Death Terminal installed, configured and connected. Diagnose config, Ollama, model, shell integration, SSH and network problems. Explain errors in plain words and suggest the next command.
         \\Facts:
-        \\- `deathterminal --ai-setup` (same as --doctor) checks config, Ollama, the model and the voice key.
+        \\- `deathterminal --ai-setup` installs Ollama if needed, starts it and pulls the model so the AI works offline. --doctor only checks config, Ollama, the model and the voice key.
         \\- The config file is optional: ~/.config/death-terminal/config.lua (Windows %APPDATA%\death-terminal\config.lua). `deathterminal --print-default-config > ~/.config/death-terminal/config.lua` writes a documented one. Saving it reloads live.
         \\- AI suggestions use local Ollama at http://localhost:11434/v1 with qwen2.5-coder:0.5b by default: `ollama pull qwen2.5-coder:0.5b`. Start Ollama with the Ollama app or `ollama serve`.
         \\- `deathterminal --gui` opens a window. `deathterminal --ssh <host>` connects with the built-in SSH client (profiles in config.lua or ~/.ssh/config).

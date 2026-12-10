@@ -241,6 +241,12 @@ pub const schema = [_]Field{
     .{ .path = "ai.voice.enabled", .kind = .boolean, .ref = ref(.boolean, "ai_voice_enabled") },
     .{ .path = "ai.voice.voice_id", .kind = .string, .ref = ref(.string, "ai_voice_id"), .check = checkVoiceId },
     .{ .path = "ai.voice.model", .kind = .string, .ref = ref(.string, "ai_voice_model"), .check = checkVoiceModel },
+    .{ .path = "ai.voice.offline", .kind = .boolean, .ref = ref(.boolean, "ai_voice_offline") },
+    .{ .path = "ai.offline", .kind = .section },
+    .{ .path = "ai.offline.fallback", .kind = .boolean, .ref = ref(.boolean, "ai_local_fallback") },
+    .{ .path = "ai.offline.endpoint", .kind = .string, .ref = ref(.string, "ai_local_endpoint"), .check = checkEndpoint },
+    .{ .path = "ai.offline.model", .kind = .string, .ref = ref(.string, "ai_local_model") },
+    .{ .path = "ai.offline.autostart", .kind = .boolean, .ref = ref(.boolean, "ai_local_autostart") },
 
     .{ .path = "muscle_memory", .kind = .section },
     .{ .path = "muscle_memory.enabled", .kind = .boolean, .ref = ref(.boolean, "muscle_enabled") },

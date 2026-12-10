@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New work stays under Unreleased. A date is the day that change landed on main. 0.1.0, further down, is the version the build already reports.
 
+### 2026-12-10
+
+- **Offline AI.** When `config.ai.endpoint` is a remote API (Grok, OpenAI, ...) that cannot be reached, fails before answering, or has no key in its environment variable, suggestions, Ask the Output, explain-last-error, Ghost Run notes and Time Travel summaries run on local Ollama instead (`config.ai.offline`, default `qwen2.5-coder:0.5b` at `http://127.0.0.1:11434/v1`). While the remote endpoint backs off, requests go straight to the local model, so nothing waits on the network. If Ollama is installed but not running, the terminal starts `ollama serve` in the background once. The status badge names who answers: `AI: Grok`, `AI: local`, `AI offline`, `AI off`.
+- `deathterminal --ai-setup` now does the setup: it installs Ollama if needed (Homebrew or Ollama.app on macOS, the official script on Linux, winget on Windows), starts it and pulls the model. `--ai-setup --dry-run` lists the steps; `--doctor` only reports.
+- Voice works offline: when ElevenLabs cannot be reached, answers are spoken by the system voice (`say` on macOS, SAPI on Windows, espeak-ng / espeak / festival on Linux). Mute still silences it. `config.ai.voice.offline = false` turns this off.
+
 ### 2026-11-27
 
 - Nous is now **Henad** (Nous Research holds the NOUS trademark): `deathterminal --henad`, `--henad-offline`, `--henad-model`, `--henad-url`, `HENAD_URL` and `HENAD_SESSION`. The old `--nous*` flags, `NOUS_URL`, `NOUS_SESSION` and the `nous-session` file still work. Online Henad is https://henad.youneek.dev.
