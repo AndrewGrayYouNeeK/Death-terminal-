@@ -685,3 +685,42 @@ test "engine: a local endpoint never uses the fallback" {
     try t.expect(u.failed != null);
     try t.expectEqual(@as(u64, 0), e.local_requests);
 }
+
+test "engine: live offline run on a real local model (DT_LIVE_OLLAMA=1)" {
+    // Manual check, skipped in CI: run inside a network namespace with no
+    // route out (sudo unshare -n) so the online endpoint cannot be reached.
+    const flag = env_mod.get("DT_LIVE_OLLAMA") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, flag, "1")) return error.SkipZigTest;
+    const key_var = if (@import("builtin").os.tag == .windows) "SystemRoot" else "HOME";
+    const e = try Engine.init(t.allocator, .{
+        .endpoint = "https://api.x.ai/v1",
+        .model = "grok-4.7",
+        .api_key_env = key_var,
+        .timeout_ms = 3000,
+        .fallback_endpoint = local.default_endpoint,
+        .fallback_model = env_mod.get("DT_LIVE_MODEL") orelse "qwen2.5-coder:0.5b",
+        .local_min_timeout_ms = 60_000,
+        .autostart_ollama = true,
+    });
+    defer e.deinit();
+    const ask_msgs = [_]openai.Message{
+        .{ .role = "system", .content = "You complete shell commands. Reply with one command only, no prose." },
+        .{ .role = "user", .content = "List every file in this folder, hidden ones too, with sizes." },
+    };
+    const start = std.time.milliTimestamp();
+    const g = try e.submit(.explain, &ask_msgs, 48, 0);
+    const u = try waitDone(e, g, 180_000);
+    defer t.allocator.free(u.text);
+    std.debug.print("\nlive: {d} ms, provider={s}, failed={?}, text: {s}\n", .{ std.time.milliTimestamp() - start, @tagName(e.activeProvider()), u.failed, u.text });
+    try t.expect(u.failed == null);
+    try t.expect(u.text.len > 0);
+    try t.expectEqual(Provider.local, e.activeProvider());
+    try t.expectEqual(Status.ready, e.getStatus());
+    // Second request: warm model, endpoint skipped while it backs off.
+    const s2 = std.time.milliTimestamp();
+    const g2 = try e.submit(.suggest, &ask_msgs, 48, 1);
+    const v2 = try waitDone(e, g2, 60_000);
+    defer t.allocator.free(v2.text);
+    std.debug.print("live warm: {d} ms, text: {s}\n", .{ std.time.milliTimestamp() - s2, v2.text });
+    try t.expect(v2.failed == null);
+}

@@ -11,7 +11,7 @@ No `config.lua` is required. With no file, the terminal uses the death theme and
 
 If nothing is listening on that port, the first suggestion attempt shows the small **AI offline** badge and one hint: Ollama is not running, and the next command is `ollama pull qwen2.5-coder:0.5b`. You can keep typing. Esc dismisses the hint. It is not shown again that session.
 
-If Ollama is running but `qwen2.5-coder:0.5b` is not pulled, the hint names that model and the same pull command, instead of a bare HTTP status. `deathterminal --ai-setup` (or `--doctor`) prints the same facts without opening a window: config found or not, Ollama reachable or not, model present or not, and whether `ELEVENLABS_API_KEY` is set. The key's value is never printed.
+If Ollama is running but `qwen2.5-coder:0.5b` is not pulled, the hint names that model and the same pull command, instead of a bare HTTP status. `deathterminal --doctor` prints the same facts without opening a window: config found or not, Ollama reachable or not, model present or not, and whether `ELEVENLABS_API_KEY` is set. The key's value is never printed.
 
 `deathterminal --henad` is a chat on top of the same check: Henad, the setup assistant, explains what is wrong and suggests the next command, offline on local Ollama and online (your own Henad account) once you are connected. See [HENAD.md](HENAD.md).
 
@@ -21,6 +21,37 @@ If Ollama is running but `qwen2.5-coder:0.5b` is not pulled, the hint names that
 > friends all speak, it needs no code generation or extra C dependency
 > (only Zig's `std.http` and `std.json`), and it streams fine over SSE.
 > There is no gRPC code in the tree.
+
+## Offline AI
+
+Everything above works with no internet. The local provider is [Ollama](https://ollama.com) on this machine:
+
+```sh
+deathterminal --ai-setup            # installs Ollama if needed, starts it, pulls the model
+deathterminal --ai-setup --dry-run  # only list the steps
+deathterminal --doctor              # only report
+```
+
+`--ai-setup` uses Homebrew (or downloads Ollama.app into /Applications) on macOS, the official install script on Linux (it may ask for sudo, and needs `zstd`), and winget on Windows. Then it starts `ollama serve` and runs `ollama pull qwen2.5-coder:0.5b` (about 400 MB). After that the model needs no network.
+
+The default endpoint is already local. When you point `config.ai.endpoint` at a remote API, the local server becomes its **offline fallback**:
+
+```lua
+config.ai.offline = {
+  fallback = true,                         -- use the local server when the endpoint is down
+  endpoint = "http://127.0.0.1:11434/v1",  -- Ollama; llama.cpp's llama-server works too
+  model = "qwen2.5-coder:0.5b",
+  autostart = true,                        -- run "ollama serve" in the background when it is down
+}
+```
+
+- The fallback is used when the remote endpoint does not answer (no network, DNS failure, timeout), returns an error before any text, or its key variable (`config.ai.api_key_env`) is unset. A request that already streamed text is never switched halfway.
+- While the remote endpoint backs off (5 s, doubling to 60 s), every request goes straight to the local model, so nothing waits on a dead network.
+- If nothing listens on port 11434 and the `ollama` command exists (on PATH, Homebrew, or inside Ollama.app), the terminal runs `ollama serve` once per session on its AI thread and waits up to 8 s. It keeps running after the terminal exits, like the Ollama app.
+- Local requests get at least 30 s, because the first one after a start loads the model. All of this happens on the AI worker thread; the terminal never waits for it.
+- The badge and status bar say who answers: **AI: Grok** (or **AI: OpenAI**, **AI: online**), **AI: local**, **AI thinking**, **AI offline** (nothing could answer), **AI off**.
+
+Why Ollama and not a bundled llama.cpp: Ollama ships signed builds for macOS (Metal), Linux (CUDA, ROCm, CPU) and Windows, shares one copy of each model with every other app, and loads and unloads models by itself. Bundling `llama-server` would need a GPU build per platform in a nightly pipeline that cross-compiles from Linux (no Metal), plus our own model downloader. Any OpenAI-compatible local server still works as `config.ai.offline.endpoint`, including `llama-server` (`http://127.0.0.1:8080/v1`) and LM Studio.
 
 ## Using it
 
@@ -48,7 +79,7 @@ config.ai.voice = {
 
 The API key is the environment variable `ELEVENLABS_API_KEY` only. It is not a config field, and it is not written into logs or the request URL. The request is `POST https://api.elevenlabs.io/v1/text-to-speech/<voice_id>?output_format=mp3_44100_128` with header `xi-api-key` and JSON `{"text","model_id"}`. Text is redacted with the same pass as other AI calls, code fences and ANSI are removed, and the clip is capped at 1200 characters.
 
-If the key is missing or ElevenLabs does not answer, speech is skipped and one short hint is shown for that window.
+If the key is missing, speech is skipped and one short hint is shown for that window. If ElevenLabs does not answer (offline), the system voice speaks instead: `say` on macOS, System.Speech (SAPI) on Windows, and `espeak-ng`, `espeak` or `festival` on Linux. The text goes through a temp file, not a command line. ElevenLabs is then skipped for a minute so speech starts at once. Mute and `Esc` stop it the same way. `config.ai.voice.offline = false` keeps it silent instead.
 
 Playback is local: `afplay` on macOS; on Linux `paplay`, then `ffplay -nodisp -autoexit`, then `mpg123 -q` (a player that exits immediately is skipped); on Windows, PowerShell `System.Windows.Media.MediaPlayer`. If none of those starts, speech is skipped.
 

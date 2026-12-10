@@ -1157,3 +1157,28 @@ test "controller: the offline badge sits in a free corner" {
     _ = try ui.compose(&term, &cells, &marks);
     try t.expect(cells.items[19].char != 'A');
 }
+
+test "controller: the badge names the provider (Grok, or local when offline or keyless)" {
+    const key_var = if (@import("builtin").os.tag == .windows) "SystemRoot" else "HOME";
+    var g = Controller.init(t.allocator, .{ .endpoint = "https://api.x.ai/v1", .model = "grok-4.7", .api_key_env = key_var });
+    defer g.deinit();
+    try t.expectEqualStrings("AI: Grok", g.statusLabel());
+    // The endpoint failed: the local fallback answers next.
+    g.engine.?.mutex.lock();
+    g.engine.?.status = .offline;
+    g.engine.?.mutex.unlock();
+    try t.expectEqualStrings("AI: local", g.statusLabel());
+    // ...unless the local server failed too.
+    g.engine.?.mutex.lock();
+    g.engine.?.local_status = .offline;
+    g.engine.?.mutex.unlock();
+    try t.expectEqualStrings("AI offline", g.statusLabel());
+
+    var k = Controller.init(t.allocator, .{ .endpoint = "https://api.x.ai/v1", .model = "grok-4.7", .api_key_env = "DT_TEST_SURELY_UNSET_KEY_VAR" });
+    defer k.deinit();
+    try t.expectEqualStrings("AI: local", k.statusLabel());
+
+    var nf = Controller.init(t.allocator, .{ .endpoint = "https://api.x.ai/v1", .model = "grok-4.7", .api_key_env = "DT_TEST_SURELY_UNSET_KEY_VAR", .local_fallback = false });
+    defer nf.deinit();
+    try t.expectEqualStrings("AI: Grok", nf.statusLabel());
+}
