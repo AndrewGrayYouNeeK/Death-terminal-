@@ -320,7 +320,7 @@ pub const Palette = struct {
     }
 };
 
-fn fill(cells: []Cell, ch: u21, f: u32, b: u32) void {
+pub fn fill(cells: []Cell, ch: u21, f: u32, b: u32) void {
     var c = Cell.init();
     c.char = ch;
     c.fg_color = f;
@@ -336,7 +336,7 @@ fn hline(cells: []Cell, l: u21, m: u21, r: u21) void {
 }
 
 /// Writes `text` from the left of `cells` (clipped); returns columns used.
-fn put(cells: []Cell, text: []const u8, f: u32, b: u32) usize {
+pub fn put(cells: []Cell, text: []const u8, f: u32, b: u32) usize {
     var col: usize = 0;
     var it = (std.unicode.Utf8View.init(text) catch return 0).iterator();
     while (it.nextCodepoint()) |cp| {

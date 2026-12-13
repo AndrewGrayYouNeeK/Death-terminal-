@@ -42,6 +42,9 @@ const ghost_hold = @import("../ghost/hold.zig");
 const time_travel = @import("../ghost/time_travel.zig");
 const muscle_mod = @import("../muscle/session.zig");
 const voice_mod = @import("../ai/voice.zig");
+const tour_mod = @import("tour.zig");
+const auth_gate = @import("../auth/gate.zig");
+const auth_store = @import("../auth/store.zig");
 
 const pty_reader = session.pty_reader;
 const Pane = session.Pane;
@@ -153,7 +156,10 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
         .last_focus = first.id,
         .last_tab = ws.currentTab().id,
         .travel = travel_hub.Hub.open(a, cfg),
+        .tour = tour_mod.Tour.init(a),
     };
+    defer gui.tour.deinit();
+    gui.setupTour();
     defer if (gui.line_buf.len > 0) a.free(gui.line_buf);
     gui.travel.activate();
     defer gui.travel.deinit();
@@ -254,6 +260,7 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
         // Fallback fonts deferred while the font index loads (macOS/Windows).
         if (gui.fonts.fallbackPending()) timeout = el.minTimeout(timeout, 50);
         if (chrome.toastTimeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
+        if (gui.tour.autoTimeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
         if (plugins.timeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
         for (ws.panes.items) |p| {
             if (p.ui.noticeTimeout(now_ms)) |t| timeout = el.minTimeout(timeout, t);
@@ -285,6 +292,10 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
                 const st = p.ai.ghostExplainState();
                 if (gui.ghost.pullAi(st.text, st.done, st.failed)) gui.touchAll();
             }
+            if (gui.tour.open and gui.tour.ai_pane == id) {
+                const st = p.ai.guideState();
+                if (st.active and gui.tour.pullAi(st.text, st.done, st.failed, p.ai.providerLabel())) gui.touchAll();
+            }
             p.ai.tick(p.term, std.time.milliTimestamp());
             if (p.ai.publishStatus(&p.ui)) gui.touch(p);
             if (p.id == gui.focusedPane().id) gui.chrome.setStatusAi(p.ai.statusLabel());
@@ -294,6 +305,7 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
                 gui.touch(p);
             }
         }
+        if (gui.tour.autoDue(std.time.milliTimestamp())) gui.tourAutoCheck(std.time.milliTimestamp());
         plugins.tick(std.time.milliTimestamp());
         try gui.pluginEffects();
         if (chrome.tickToasts(std.time.milliTimestamp())) gui.touchAll();
@@ -454,6 +466,8 @@ const Gui = struct {
     /// Risky-command preview. Enter is held until Run, Cancel, or a snapshot.
     ghost: ghost_hold.Hold,
     voice: *voice_mod.Speaker,
+    /// The AI walkthrough popup (tour.zig).
+    tour: tour_mod.Tour,
     window_focused: bool = true,
     need_present: bool = false,
     /// Expose/resize: redraw even if the frame is unchanged.
@@ -582,6 +596,7 @@ const Gui = struct {
             const area = self.ws.area;
             self.ghost.draw(self.ws.cells.items, self.ws.marks.items, self.ws.cols, area.y, area.y + area.h);
         }
+        if (self.tour.open) self.tour.draw(self.ws.cells.items, self.ws.marks.items, comp.rows, self.ws.cols);
         const fp = self.focusedPane();
         var v = frame_mod.View.fromTerminal(fp.term);
         // Reverse video (DECSCNM) is whole-window: only with one pane shown.
@@ -589,7 +604,7 @@ const Gui = struct {
         v.focused = self.window_focused;
         v.blink_on = self.blink_on;
         v.line_sizes = self.lineSizesFor(comp.rows);
-        v.cursor_visible = comp.cursor_visible and !self.travel.isOpen() and !self.ghost.open;
+        v.cursor_visible = comp.cursor_visible and !self.travel.isOpen() and !self.ghost.open and !self.tour.open;
         v.marks = self.ws.marks.items;
         v.palette = self.palette;
         v.selection_bg = self.palette.selection_bg;
@@ -1105,6 +1120,11 @@ const Gui = struct {
             .action => |a| try self.handleAction(a),
             .paste => |pv| {
                 if (self.travel.isOpen()) return;
+                if (self.tour.open and pv.purpose == .paste) {
+                    try self.tour.paste(pv.data);
+                    self.touchAll();
+                    return;
+                }
                 if (self.share.promptOpen()) {
                     self.share.promptPaste(pv.data);
                     self.touchAll();
@@ -1149,6 +1169,11 @@ const Gui = struct {
             const result = self.travel.onText(self.focusedPane().id, bytes);
             if (result == .close) self.travel.close();
             self.touchAll();
+            return;
+        }
+        if (self.tour.open) {
+            _ = try self.tour.handleText(bytes);
+            try self.pumpTour();
             return;
         }
         if (self.ghost.open) {
@@ -1212,6 +1237,11 @@ const Gui = struct {
             const result = self.travel.onKey(self.focusedPane().id, key);
             if (result == .close) self.travel.close();
             self.touchAll();
+            return;
+        }
+        if (self.tour.open) {
+            _ = try self.tour.handleKey(key, mods);
+            try self.pumpTour();
             return;
         }
         if (self.ghost.open) {
@@ -1394,6 +1424,14 @@ const Gui = struct {
             self.touchAll();
             return;
         }
+        // The walkthrough is modal: only keys that mean something to it get
+        // through (Esc, Tab, arrows, ...); paste goes into its question box.
+        if (self.tour.open) {
+            if (act == .paste) {
+                self.window.requestClipboard(.clipboard, .paste);
+            } else if (events.keysymToKey(a.sym) != null) try self.keyFallback(a);
+            return;
+        }
         // Overlays own the keyboard until they close. Ghost Run's `t` is a
         // snapshot, and Ctrl+Alt+T does not open Time Travel on top of it.
         if ((self.ws.confirm != null or self.ws.rename != null or self.ghost.open) and act != .command_palette) return self.keyFallback(a);
@@ -1555,6 +1593,10 @@ const Gui = struct {
                 self.touchAll();
             },
             .whats_new => try self.showWhatsNew(now),
+            .ai_tour => {
+                self.tour.show();
+                try self.pumpTour();
+            },
             else => {
                 if (try fp.ui.handleAction(fp.term, act)) {
                     if (act == .ai_accept) fp.ai.onAccepted();
@@ -1562,6 +1604,70 @@ const Gui = struct {
                     self.touch(fp);
                 } else return self.keyFallback(a);
             },
+        }
+    }
+
+    // ---------------------------------------------------------- walkthrough
+
+    /// First-run popup: skipped by DT_NO_TOUR, when it was seen before, or
+    /// when there is no state folder.
+    fn setupTour(self: *Gui) void {
+        const disabled = env_mod.get(tour_mod.no_tour_env) != null;
+        const marker = tour_mod.markerPath(self.a) catch null;
+        defer if (marker) |m| self.a.free(m);
+        self.tour.setupAuto(marker, disabled, std.time.milliTimestamp());
+    }
+
+    /// Open the popup once sign-in is done (at once when sign-in is off).
+    fn tourAutoCheck(self: *Gui, now: i64) void {
+        var signed_in = true;
+        if (auth_gate.required) {
+            var arena = std.heap.ArenaAllocator.init(self.a);
+            defer arena.deinit();
+            signed_in = auth_store.load(arena.allocator()) != null;
+        }
+        if (self.tour.autoCheck(auth_gate.required, signed_in, now)) {
+            self.pumpTour() catch {};
+            self.touchAll();
+        }
+    }
+
+    /// Run what the popup asked for: stop an old AI request, send a new
+    /// question. The popup shows its built-in guide answer meanwhile, and
+    /// keeps it when no AI can answer.
+    fn pumpTour(self: *Gui) !void {
+        if (self.tour.takeCancel()) {
+            const p = self.ws.pane(self.tour.ai_pane) orelse self.focusedPane();
+            p.ai.cancelGuide();
+        }
+        if (self.tour.takeAsk()) |question| {
+            const fp = self.focusedPane();
+            var sys = std.ArrayList(u8).init(self.a);
+            defer sys.deinit();
+            try tour_mod.systemPrompt(sys.writer(), self.tour.bindings, self.tour.mac);
+            self.tour.ai_pane = fp.id;
+            const sent = fp.ai.askGuide(sys.items, question) catch false;
+            if (!sent) self.tour.aiUnavailable();
+        }
+        self.touchAll();
+    }
+
+    fn tourMouse(self: *Gui, m: events.MouseInput) !void {
+        if (m.action != .press) return;
+        switch (m.button) {
+            .wheel_up, .wheel_down => {
+                self.tour.handleWheel(m.button == .wheel_up);
+                self.touchAll();
+            },
+            .left => {
+                const cw: i32 = @intCast(@max(self.cellW(), 1));
+                const ch: i32 = @intCast(@max(self.cellH(), 1));
+                const col: u16 = @intCast(std.math.clamp(@divFloor(m.x, cw), 0, @as(i32, std.math.maxInt(u16))));
+                const row: u16 = @intCast(std.math.clamp(@divFloor(m.y, ch), 0, @as(i32, std.math.maxInt(u16))));
+                _ = try self.tour.handleClick(col, row);
+                try self.pumpTour();
+            },
+            else => {},
         }
     }
 
@@ -1584,6 +1690,7 @@ const Gui = struct {
             }
             return;
         }
+        if (self.tour.open) return self.tourMouse(m);
         if (self.chrome.palette != null or ws.confirm != null or self.ghost.open) return;
         const cw: i32 = @intCast(self.cellW());
         const ch: i32 = @intCast(self.cellH());

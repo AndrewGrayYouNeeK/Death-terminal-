@@ -782,6 +782,7 @@ test {
     _ = @import("app/prefs.zig");
     _ = @import("app/ui.zig");
     _ = @import("app/palette.zig");
+    _ = @import("app/tour.zig");
     _ = @import("app/layout.zig");
     _ = @import("app/tabs.zig");
     _ = @import("app/spawn.zig");

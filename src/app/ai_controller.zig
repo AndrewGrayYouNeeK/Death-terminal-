@@ -15,6 +15,7 @@ const context = @import("../ai/context.zig");
 const ask = @import("../ai/ask.zig");
 const ghost_explain = @import("../ghost/explain.zig");
 const doctor = @import("../ai/doctor.zig");
+const redact = @import("../ai/redact.zig");
 const local = @import("../ai/local.zig");
 const builtin_ai = @import("../ai/builtin.zig");
 const si = terminal.shell_integration;
@@ -161,6 +162,12 @@ pub const Controller = struct {
     ghost_text: std.ArrayList(u8),
     ghost_done: bool = false,
     ghost_failed: bool = false,
+    /// The AI walkthrough's question (`Kind.guide`). Same hand-off as the
+    /// Ghost Run note: the popup reads `guideState`.
+    guide_gen: u64 = 0,
+    guide_text: std.ArrayList(u8),
+    guide_done: bool = false,
+    guide_failed: bool = false,
     /// True from submit until that request finishes. The engine status stays
     /// `.ready` while a request is in flight, so the label needs these.
     explain_pending: bool = false,
@@ -224,6 +231,7 @@ pub const Controller = struct {
             .explain_title = std.ArrayList(u8).init(allocator),
             .ask_title = std.ArrayList(u8).init(allocator),
             .ghost_text = std.ArrayList(u8).init(allocator),
+            .guide_text = std.ArrayList(u8).init(allocator),
         };
         self.startEngine();
         return self;
@@ -236,6 +244,7 @@ pub const Controller = struct {
         self.ask_title.deinit();
         self.freeAskRegion();
         self.ghost_text.deinit();
+        self.guide_text.deinit();
     }
 
     fn startEngine(self: *Controller) void {
@@ -519,6 +528,13 @@ pub const Controller = struct {
                     if (u.done and u.failed == null and u.text.len > 0) self.noteAnswer(u.text);
                     changed = true;
                 },
+                .guide => if (u.gen == self.guide_gen and self.guide_gen != 0) {
+                    self.guide_text.clearRetainingCapacity();
+                    self.guide_text.appendSlice(u.text) catch {};
+                    self.guide_done = u.done;
+                    self.guide_failed = u.failed != null;
+                    changed = true;
+                },
                 .summarize => if (u.gen == self.summary_gen) {
                     if (u.done or u.failed != null) self.summary_pending = false;
                     if (self.on_summary) |cb| if (self.summary_ctx) |ctx| {
@@ -601,6 +617,42 @@ pub const Controller = struct {
         if (kept == list.len) return list;
         const out = try self.allocator.realloc(list, kept);
         return out;
+    }
+
+    /// The AI walkthrough asks "question" with "system" as the system
+    /// prompt (Death Terminal's real features and shortcuts). The answer is
+    /// read with `guideState`. False = no AI engine (disabled in config).
+    pub fn askGuide(self: *Controller, system: []const u8, question: []const u8) !bool {
+        const e = self.engine orelse return false;
+        self.noteAnswer(null);
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const q = try redact.redact(arena, std.mem.trim(u8, question, " \t\r\n"));
+        var msgs = try arena.alloc(openai.Message, 2);
+        msgs[0] = .{ .role = "system", .content = system };
+        msgs[1] = .{ .role = "user", .content = q };
+        self.guide_text.clearRetainingCapacity();
+        self.guide_done = false;
+        self.guide_failed = false;
+        self.guide_gen = try e.submit(.guide, msgs, @max(self.settings.explain_max_tokens, 200), 0);
+        // This request replaced any suggestion that was being fetched.
+        self.suggest_anchor = null;
+        return true;
+    }
+
+    pub fn cancelGuide(self: *Controller) void {
+        if (self.guide_gen == 0) return;
+        if (!self.guide_done) if (self.engine) |e| e.cancelAll();
+        self.guide_gen = 0;
+        self.guide_done = true;
+        self.guide_text.clearRetainingCapacity();
+    }
+
+    pub const GuideState = struct { text: []const u8, done: bool, failed: bool, active: bool };
+
+    pub fn guideState(self: *const Controller) GuideState {
+        return .{ .text = self.guide_text.items, .done = self.guide_done, .failed = self.guide_failed, .active = self.guide_gen != 0 };
     }
 
     /// Ctrl+Shift+Q. A second press closes the bar.
@@ -740,6 +792,12 @@ pub const Controller = struct {
     pub fn statusLabel(self: *Controller) []const u8 {
         if (!self.settings.enabled or self.engine == null) return "AI off";
         if (self.thinking()) return "AI thinking";
+        return self.providerLabel();
+    }
+
+    /// Who answers, ignoring whether a request is running ("AI: built-in").
+    pub fn providerLabel(self: *Controller) []const u8 {
+        if (!self.settings.enabled or self.engine == null) return "AI off";
         const e = self.engine.?;
         const provider = e.activeProvider();
         if (provider != .primary or e.getStatus() == .offline) {
@@ -794,6 +852,7 @@ pub const Controller = struct {
         if (self.explain_pending) return true;
         if (self.summary_pending) return true;
         if (self.ghost_gen != 0 and !self.ghost_done) return true;
+        if (self.guide_gen != 0 and !self.guide_done) return true;
         return false;
     }
 
@@ -1096,6 +1155,79 @@ test "controller: ask reports AI offline when the endpoint is down" {
     try t.expectEqualStrings("AI offline", ui.ai_status.?);
     var buf: [80]u8 = undefined;
     try t.expect(std.mem.indexOf(u8, ui.ask.barText(&buf), "AI offline") != null);
+}
+
+fn guideFinished(c: *Controller) bool {
+    return c.guideState().done;
+}
+
+fn waitGuide(c: *Controller, ui: *Ui, term: *Terminal) !void {
+    const deadline = std.time.milliTimestamp() + 3000;
+    while (std.time.milliTimestamp() < deadline) {
+        var fds = [_]io.PollFd{io.pollFd(c.wakeFd(), io.POLL.IN)};
+        _ = io.poll(&fds, 50);
+        _ = try c.onWake(ui, term, std.time.milliTimestamp());
+        if (guideFinished(c)) return;
+    }
+    return error.TestTimeout;
+}
+
+test "controller: the walkthrough question reaches the AI with the system prompt and streams back" {
+    const replies = [_]mock.Reply{.{ .chunks = mock.sse(&.{ "Press Ctrl+Shift+E ", "to split right." }) }};
+    const srv = try mock.MockServer.start(t.allocator, &replies);
+    defer srv.deinit();
+    var url_buf: [64]u8 = undefined;
+    var term = try Terminal.initBuffer(t.allocator, 6, 60, 16);
+    defer term.deinit();
+    var ui = Ui.init(t.allocator, .{});
+    defer ui.deinit();
+    var c = Controller.init(t.allocator, .{ .endpoint = srv.url(&url_buf), .model = "m" });
+    defer c.deinit();
+    try t.expect(!c.guideState().active);
+    try t.expect(try c.askGuide("SYSTEM-PROMPT-MARKER", "How do I split panes? my key is sk-abcdefghijklmnopqrstuvwxyz0123456789"));
+    try t.expect(c.guideState().active);
+    try t.expectEqualStrings("AI thinking", c.statusLabel());
+    try waitGuide(&c, &ui, &term);
+    const st = c.guideState();
+    try t.expect(!st.failed);
+    try t.expectEqualStrings("Press Ctrl+Shift+E to split right.", st.text);
+    try t.expectEqualStrings("AI: local", c.providerLabel());
+    const req = srv.requests.items[0];
+    try t.expect(std.mem.indexOf(u8, req, "SYSTEM-PROMPT-MARKER") != null);
+    try t.expect(std.mem.indexOf(u8, req, "How do I split panes?") != null);
+    // Secrets in the question are redacted like every other AI request.
+    try t.expect(std.mem.indexOf(u8, req, "sk-abcdefghijklmnopqrstuvwxyz0123456789") == null);
+    // The walkthrough answer is not shown as an error notice or a ghost.
+    try t.expect(ui.notice == null);
+    try t.expect(ui.ghost == null);
+    c.cancelGuide();
+    try t.expect(!c.guideState().active);
+}
+
+test "controller: the walkthrough question fails cleanly when no AI can answer" {
+    const srv = try mock.MockServer.start(t.allocator, &.{});
+    var url_buf: [64]u8 = undefined;
+    const url = try t.allocator.dupe(u8, srv.url(&url_buf));
+    defer t.allocator.free(url);
+    srv.deinit();
+    var term = try Terminal.initBuffer(t.allocator, 6, 60, 16);
+    defer term.deinit();
+    var ui = Ui.init(t.allocator, .{});
+    defer ui.deinit();
+    var c = Controller.init(t.allocator, .{ .endpoint = url, .model = "m" });
+    defer c.deinit();
+    try t.expect(try c.askGuide("sys", "How do I connect over SSH?"));
+    try waitGuide(&c, &ui, &term);
+    try t.expect(c.guideState().failed);
+    try t.expectEqualStrings("AI offline", c.statusLabel());
+}
+
+test "controller: the walkthrough question reports no engine when the AI is disabled" {
+    var c = Controller.init(t.allocator, .{ .enabled = false });
+    defer c.deinit();
+    try t.expect(!(try c.askGuide("sys", "anything")));
+    try t.expect(!c.guideState().active);
+    c.cancelGuide(); // harmless
 }
 
 test "controller: a missing model says so, once" {

@@ -17,7 +17,7 @@ const posix = std.posix;
 const openai = @import("openai.zig");
 const local = @import("local.zig");
 
-pub const Kind = enum { suggest, explain, ask, ghost_explain, summarize };
+pub const Kind = enum { suggest, explain, ask, ghost_explain, summarize, guide };
 
 /// Who answers: the configured endpoint, the built-in model, or the
 /// local (Ollama) fallback.
