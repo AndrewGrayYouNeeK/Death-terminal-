@@ -5,10 +5,13 @@
 # cpp/redundant-null-check-simple at vendor/libssh2-1.11.1/src/userauth.c:1497
 # is upstream code; excluding vendor/ is the suppression, not an in-tree edit.
 #
-# GitHub code scanning default setup reads this file when the repository is
-# configured to use .github/codeql/codeql-config.yml (the path default setup
-# documents for a custom configuration).
+# Applied by .github/workflows/codeql.yml (advanced setup), which names this
+# file in config-file. Default setup did not apply it, so it was replaced.
+# vendor/llama.cpp (vendored llama.cpp/ggml, see vendor/llama.cpp/VENDOR.md)
+# is covered by the vendor/ entries and listed explicitly for clarity.
 name: "Death Terminal CodeQL"
 paths-ignore:
   - vendor
   - vendor/**
+  - vendor/llama.cpp
+  - vendor/llama.cpp/**
