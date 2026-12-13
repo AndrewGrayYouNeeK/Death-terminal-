@@ -209,7 +209,7 @@ test "lua config: config.example.lua is valid and matches the defaults" {
     try t.expectEqual(@as(usize, 0), d.items.items.len);
     var def = config.Config.init(t.allocator);
     defer def.deinit();
-    inline for (.{ "rows", "cols", "scale", "backend", "headless", "font_size", "line_height", "font_retro", "font_ligatures", "cursor_shape", "max_fps", "read_budget_kb", "scrollback_lines", "scrollbar", "scroll_lines", "copy_on_select", "paste_confirm", "default_keybindings", "ai_enabled", "ai_timeout_ms", "ai_debounce_ms", "ai_max_tokens", "ai_explain_max_tokens", "ai_history", "ai_output_lines", "ai_ask_enabled", "ai_ask_max_lines", "ai_voice_enabled", "ai_voice_offline", "ai_local_fallback", "ai_local_autostart", "shell_integration", "muscle_enabled", "muscle_min_repeats", "muscle_max_len", "ssh_enabled", "ssh_keepalive_s", "confirm_close", "dim_inactive", "inherit_cwd", "allow_column_switch", "status_bar", "ghost_run_enabled", "ghost_run_ai", "share_enabled", "share_port", "tt_enabled", "tt_max_dir_mb", "tt_retention", "tt_ai_summary" }) |name| {
+    inline for (.{ "rows", "cols", "scale", "backend", "headless", "font_size", "line_height", "font_retro", "font_ligatures", "cursor_shape", "max_fps", "read_budget_kb", "scrollback_lines", "scrollbar", "scroll_lines", "copy_on_select", "paste_confirm", "default_keybindings", "ai_enabled", "ai_timeout_ms", "ai_debounce_ms", "ai_max_tokens", "ai_explain_max_tokens", "ai_history", "ai_output_lines", "ai_ask_enabled", "ai_ask_max_lines", "ai_voice_enabled", "ai_voice_offline", "ai_local_fallback", "ai_local_autostart", "ai_builtin_enabled", "ai_builtin_threads", "ai_builtin_context", "ai_builtin_idle_s", "ai_builtin_auto_download", "shell_integration", "muscle_enabled", "muscle_min_repeats", "muscle_max_len", "ssh_enabled", "ssh_keepalive_s", "confirm_close", "dim_inactive", "inherit_cwd", "allow_column_switch", "status_bar", "ghost_run_enabled", "ghost_run_ai", "share_enabled", "share_port", "tt_enabled", "tt_max_dir_mb", "tt_retention", "tt_ai_summary" }) |name| {
         try t.expectEqual(@field(def, name), @field(cfg, name));
     }
     inline for (.{ "font_family", "theme", "present_mode", "osc52", "word_chars", "url_open_command", "shell_program", "shell_cwd", "ai_endpoint", "ai_model", "ai_reasoning", "ai_api_key_env", "ai_accept_key", "ai_voice_id", "ai_voice_model", "ai_local_endpoint", "ai_local_model", "ssh_config_file", "ssh_known_hosts", "tab_bar", "share_bind", "share_advertise", "share_relay" }) |name| {
@@ -340,7 +340,7 @@ test "lua config: ai options are validated" {
     try t.expect(d.contains("looks like an API key"));
     try t.expect(d.contains("key chord"));
     // Rejected values keep the defaults; valid ones apply.
-    try t.expectEqualStrings("http://localhost:11434/v1", cfg.ai_endpoint);
+    try t.expectEqualStrings("builtin", cfg.ai_endpoint);
     try t.expectEqualStrings("", cfg.ai_api_key_env);
     try t.expectEqualStrings("llama3.2:1b", cfg.ai_model);
     try t.expectEqual(@as(u32, 150), cfg.ai_debounce_ms);
@@ -604,4 +604,19 @@ test "lua config: share.relay accepts off, a wss url, or host:port" {
     defer bad.deinit();
     try t.expect(d.contains("share.relay"));
     try t.expect(d.contains("wss://"));
+}
+
+test "lua config: built-in AI options" {
+    var diags = config.Diagnostics.init(t.allocator);
+    defer diags.deinit();
+    var cfg = loadStr("config.ai.endpoint = \"builtin\"\nconfig.ai.builtin = { enabled = false, model = \"/m.gguf\", threads = 3, context = 2048, idle_unload_s = 0, auto_download = false }\n", &diags);
+    defer cfg.deinit();
+    try t.expect(!diags.hasErrors());
+    try t.expectEqualStrings("builtin", cfg.ai_endpoint);
+    try t.expect(!cfg.ai_builtin_enabled);
+    try t.expectEqualStrings("/m.gguf", cfg.ai_builtin_model);
+    try t.expectEqual(@as(u16, 3), cfg.ai_builtin_threads);
+    try t.expectEqual(@as(u32, 2048), cfg.ai_builtin_context);
+    try t.expectEqual(@as(u32, 0), cfg.ai_builtin_idle_s);
+    try t.expect(!cfg.ai_builtin_auto_download);
 }

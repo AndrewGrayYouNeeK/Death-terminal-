@@ -1,17 +1,18 @@
 # AI command suggestions
 
 YouNeeK Death Terminal suggests how to finish the command you are typing and can
-explain why the last command failed. It talks to any **OpenAI-compatible
-chat/completions endpoint** over plain HTTP/JSON with SSE streaming. The
-default is a local [Ollama](https://ollama.com) at
-`http://localhost:11434/v1` with the small `qwen2.5-coder:0.5b` model, so
-nothing leaves your machine unless you point it somewhere else.
+explain why the last command failed. By default it runs a small model
+**built into the app** (Qwen2.5-Coder 0.5B Instruct on llama.cpp), so it works
+on any computer with no server, no account and no network. It can also talk to
+any **OpenAI-compatible chat/completions endpoint** (Grok, OpenAI, Ollama, ...)
+over HTTP/JSON with SSE streaming; the built-in model then answers whenever
+that endpoint is unreachable.
 
-No `config.lua` is required. With no file, the terminal uses the death theme and AI enabled at the endpoint above. It does not create a config file for you.
+No `config.lua` is required. With no file, the terminal uses the death theme and the built-in AI. It does not create a config file for you.
 
-If nothing is listening on that port, the first suggestion attempt shows the small **AI offline** badge and one hint: Ollama is not running, and the next command is `ollama pull qwen2.5-coder:0.5b`. You can keep typing. Esc dismisses the hint. It is not shown again that session.
+When the built-in model is not there yet (a build without it, before the first download finishes) the badge shows the download, and the first failure explains how to fetch it with `deathterminal --ai-setup`. With an Ollama endpoint and nothing listening on that port, the first suggestion attempt shows the small **AI offline** badge and one hint: Ollama is not running, and the next command is `ollama pull qwen2.5-coder:0.5b`. You can keep typing. Esc dismisses the hint. It is not shown again that session.
 
-If Ollama is running but `qwen2.5-coder:0.5b` is not pulled, the hint names that model and the same pull command, instead of a bare HTTP status. `deathterminal --doctor` prints the same facts without opening a window: config found or not, Ollama reachable or not, model present or not, and whether `ELEVENLABS_API_KEY` is set. The key's value is never printed.
+If Ollama is running but `qwen2.5-coder:0.5b` is not pulled, the hint names that model and the same pull command, instead of a bare HTTP status. `deathterminal --doctor` prints the same facts without opening a window: config found or not, built-in model present or not, Ollama reachable or not, and whether `ELEVENLABS_API_KEY` is set. The key's value is never printed.
 
 `deathterminal --henad` is a chat on top of the same check: Henad, the setup assistant, explains what is wrong and suggests the next command, offline on local Ollama and online (your own Henad account) once you are connected. See [HENAD.md](HENAD.md).
 
@@ -22,19 +23,42 @@ If Ollama is running but `qwen2.5-coder:0.5b` is not pulled, the hint names that
 > (only Zig's `std.http` and `std.json`), and it streams fine over SSE.
 > There is no gRPC code in the tree.
 
-## Offline AI
+## Built-in AI (default)
 
-Everything above works with no internet. The local provider is [Ollama](https://ollama.com) on this machine:
+`config.ai.endpoint = "builtin"` (the default) runs the model inside the terminal:
+
+- **Engine:** llama.cpp (MIT, vendored in `vendor/llama.cpp`, see its VENDOR.md) compiled by `zig build` for every release target, CPU only: NEON on Apple Silicon and ARM Linux, AVX2/FMA on x86-64 (a CPU without AVX2 is detected at run time and skips the built-in model; Grok or Ollama still work). It adds about 6 MB to the binary.
+- **Model:** [Qwen2.5-Coder-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF) Q4_K_M GGUF (Apache-2.0, 469 MiB), a separate file, never in git. Release packages bundle it (macOS .app `Contents/Resources/share/death-terminal/models`, Windows `models\` next to the exe, AppImage / .deb / .rpm / tarball `share/death-terminal/models`). Builds without it (install.sh, nightly, `zig build`) download it once to the data folder, verifying its SHA-256: `~/Library/Application Support/death-terminal/models`, `~/.local/share/death-terminal/models` (or `$XDG_DATA_HOME`), `%LOCALAPPDATA%\death-terminal\models`. The download starts on the first AI request (the badge shows **AI: downloading N%**) or explicitly with `deathterminal --ai-setup`. After that nothing touches the network.
+- **Threads and memory:** the model loads on first use (about 0.3 to 1.3 s), runs on its own threads (half the cores, at most 8) and is freed after 5 idle minutes. Requests run on the AI worker thread and stream tokens to the ghost text and answers like any provider; typing, rendering and the shell never wait for it. A new keystroke cancels the running generation.
+- **Speed** (x86-64 Linux box, 4 threads, no network): first token 0.2 to 0.4 s after the prompt, about 20 to 50 tokens/s. Apple Silicon is faster.
+
+```lua
+config.ai.builtin = {
+  enabled = true,
+  model = "",              -- another GGUF file; "" = the bundled / downloaded Qwen model
+  threads = 0,             -- 0 = half the CPU cores, at most 8
+  context = 4096,
+  idle_unload_s = 300,     -- free the memory after this long unused (0 = never)
+  auto_download = true,    -- fetch the model on first use when it is missing
+}
+```
+
+Who answers, in order: the configured endpoint when it is an API that is reachable and has its key (e.g. Grok with `XAI_API_KEY`), else the built-in model, else Ollama (if `config.ai.offline` is set up), else **AI offline**. The badge says **AI: Grok**, **AI: built-in**, **AI: local** (Ollama) or **AI offline**. `DT_AI_MODEL=/path/model.gguf` overrides the model file for one run; `DT_AI_DEBUG=1` prints llama.cpp errors.
+
+## Offline AI with Ollama (optional)
+
+The built-in model covers offline use. Ollama is an optional extra, e.g. for bigger models or a GPU:
 
 ```sh
-deathterminal --ai-setup            # installs Ollama if needed, starts it, pulls the model
+deathterminal --ai-setup            # downloads the built-in model if it is missing
+deathterminal --ai-setup --ollama   # also installs Ollama if needed, starts it, pulls its model
 deathterminal --ai-setup --dry-run  # only list the steps
 deathterminal --doctor              # only report
 ```
 
-`--ai-setup` uses Homebrew (or downloads Ollama.app into /Applications) on macOS, the official install script on Linux (it may ask for sudo, and needs `zstd`), and winget on Windows. Then it starts `ollama serve` and runs `ollama pull qwen2.5-coder:0.5b` (about 400 MB). After that the model needs no network.
+`--ai-setup --ollama` uses Homebrew (or downloads Ollama.app into /Applications) on macOS, the official install script on Linux (it may ask for sudo, and needs `zstd`), and winget on Windows. Then it starts `ollama serve` and runs `ollama pull qwen2.5-coder:0.5b` (about 400 MB). After that the model needs no network.
 
-The default endpoint is already local. When you point `config.ai.endpoint` at a remote API, the local server becomes its **offline fallback**:
+When `config.ai.endpoint` is a remote API, a local Ollama server is the last **offline fallback**, after the built-in model:
 
 ```lua
 config.ai.offline = {
@@ -51,7 +75,7 @@ config.ai.offline = {
 - Local requests get at least 30 s, because the first one after a start loads the model. All of this happens on the AI worker thread; the terminal never waits for it.
 - The badge and status bar say who answers: **AI: Grok** (or **AI: OpenAI**, **AI: online**), **AI: local**, **AI thinking**, **AI offline** (nothing could answer), **AI off**.
 
-Why Ollama and not a bundled llama.cpp: Ollama ships signed builds for macOS (Metal), Linux (CUDA, ROCm, CPU) and Windows, shares one copy of each model with every other app, and loads and unloads models by itself. Bundling `llama-server` would need a GPU build per platform in a nightly pipeline that cross-compiles from Linux (no Metal), plus our own model downloader. Any OpenAI-compatible local server still works as `config.ai.offline.endpoint`, including `llama-server` (`http://127.0.0.1:8080/v1`) and LM Studio.
+The built-in model replaced Ollama as the default because it needs nothing installed. Ollama (or `llama-server`, LM Studio, ...) still works as `config.ai.offline.endpoint` or as the main endpoint.
 
 ## Using it
 

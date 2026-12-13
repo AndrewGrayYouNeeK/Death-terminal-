@@ -192,7 +192,11 @@ pub fn run(loop: *el.EventLoop, vk: *renderer.VulkanRenderer, first_term: *termi
     }
     _ = gui.focusedPane().ai.publishStatus(&gui.focusedPane().ui);
     gui.chrome.setStatusAi(gui.focusedPane().ai.statusLabel());
-    if (gui.focusedPane().ai.engine != null) std.debug.print("  → AI: {s} via {s}\n", .{ cfg.ai_model, cfg.ai_endpoint });
+    if (gui.focusedPane().ai.engine != null) {
+        if (std.mem.eql(u8, cfg.ai_endpoint, "builtin")) {
+            std.debug.print("  → AI: built-in model\n", .{});
+        } else std.debug.print("  → AI: {s} via {s}\n", .{ cfg.ai_model, cfg.ai_endpoint });
+    }
     std.debug.print("GUI terminal active ({s}, scale={d:.2}). Close the window or exit the shell to quit.\n", .{ @tagName(window.backend), window.scale });
 
     _ = try gui.present(true);

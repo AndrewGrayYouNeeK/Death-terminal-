@@ -19,8 +19,23 @@ const local = @import("local.zig");
 
 pub const Kind = enum { suggest, explain, ask, ghost_explain, summarize };
 
-/// Which server answers: the configured endpoint, or the local fallback.
-pub const Provider = enum(u8) { primary, local };
+/// Who answers: the configured endpoint, the built-in model, or the
+/// local (Ollama) fallback.
+pub const Provider = enum(u8) { primary, builtin, local };
+
+/// ai.endpoint value that means "the built-in model is the provider".
+pub const builtin_endpoint = "builtin";
+
+/// The in-process model (src/ai/builtin.zig), behind function pointers so
+/// tests can stand in for it.
+pub const Builtin = struct {
+    ctx: *anyopaque,
+    /// The model file is present and the CPU can run it.
+    ready: *const fn (ctx: *anyopaque) bool,
+    /// Called when a request finds it not ready (starts the download).
+    prepare: *const fn (ctx: *anyopaque) void,
+    generate: *const fn (ctx: *anyopaque, messages: []const openai.Message, max_tokens: u32, cancel: *openai.Cancel, sink_ctx: *anyopaque, on_delta: *const fn (*anyopaque, []const u8) bool) openai.Error!void,
+};
 
 pub const Status = enum(u8) {
     /// Nothing has failed (or the last request worked).
@@ -48,7 +63,20 @@ pub const Options = struct {
     local_min_timeout_ms: u32 = 0,
     /// Run "ollama serve" once when the local server refuses connections.
     autostart_ollama: bool = false,
+    /// Built-in model: tried after the endpoint and before the Ollama
+    /// fallback. With endpoint = "builtin" it is the first choice.
+    builtin: ?Builtin = null,
 };
+
+/// The endpoint is an HTTP API (not the built-in model).
+pub fn httpPrimary(o: Options) bool {
+    return !std.mem.eql(u8, o.endpoint, builtin_endpoint);
+}
+
+fn builtinReady(o: Options) bool {
+    const b = o.builtin orelse return false;
+    return b.ready(b.ctx);
+}
 
 /// The fallback applies (a remote endpoint with a distinct local server).
 pub fn hasFallback(o: Options) bool {
@@ -123,6 +151,10 @@ pub const Engine = struct {
     local_requests: u64 = 0,
     /// Outcome of the last local fallback attempt.
     local_status: Status = .ready,
+    /// Outcome of the last built-in attempt.
+    builtin_status: Status = .ready,
+    /// Requests run on the built-in model (tests).
+    builtin_requests: u64 = 0,
     /// Who answered the last successful request.
     served_by: Provider = .primary,
     /// Worker thread only: "ollama serve" was already tried this session.
@@ -176,6 +208,7 @@ pub const Engine = struct {
             .fallback_model = try a.dupe(u8, o.fallback_model),
             .local_min_timeout_ms = o.local_min_timeout_ms,
             .autostart_ollama = o.autostart_ollama,
+            .builtin = o.builtin,
         };
     }
 
@@ -192,6 +225,7 @@ pub const Engine = struct {
         self.opts = copy;
         self.status = .ready;
         self.local_status = .ready;
+        self.builtin_status = .ready;
         self.backoff_ms = 0;
         self.retry_at_ms = 0;
     }
@@ -260,18 +294,28 @@ pub const Engine = struct {
     pub fn getStatus(self: *Engine) Status {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (!hasFallback(self.opts)) return self.status;
-        if (self.status == .ready and !keyMissing(self.opts)) return .ready;
-        return self.local_status;
+        const o = self.opts;
+        const http = httpPrimary(o);
+        if (http and self.status == .ready and !keyMissing(o)) return .ready;
+        if (builtinReady(o) and self.builtin_status == .ready) return .ready;
+        if (hasFallback(o)) return self.local_status;
+        if (http) return self.status;
+        return .offline;
     }
 
     /// Who will answer the next request.
     pub fn activeProvider(self: *Engine) Provider {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (!hasFallback(self.opts)) return .primary;
-        if (keyMissing(self.opts) or self.status == .offline) return .local;
-        return .primary;
+        const o = self.opts;
+        const http = httpPrimary(o);
+        const bi = builtinReady(o);
+        const fb = hasFallback(o);
+        if (http and !bi and !fb) return .primary;
+        if (http and !keyMissing(o) and self.status == .ready) return .primary;
+        if (bi) return .builtin;
+        if (fb) return .local;
+        return if (http) .primary else .builtin;
     }
 
     /// Endpoint of the active provider, copied into buf.
@@ -279,7 +323,11 @@ pub const Engine = struct {
         const p = self.activeProvider();
         self.mutex.lock();
         defer self.mutex.unlock();
-        const src = if (p == .local) self.opts.fallback_endpoint else self.opts.endpoint;
+        const src = switch (p) {
+            .local => self.opts.fallback_endpoint,
+            .builtin => builtin_endpoint,
+            .primary => self.opts.endpoint,
+        };
         const n = @min(buf.len, src.len);
         @memcpy(buf[0..n], src[0..n]);
         return buf[0..n];
@@ -325,6 +373,7 @@ pub const Engine = struct {
             var skip_offline = false;
             var skip_primary = false;
             var fallback = false;
+            var bi = false;
             {
                 self.mutex.lock();
                 defer self.mutex.unlock();
@@ -344,12 +393,16 @@ pub const Engine = struct {
                     continue;
                 };
                 fallback = hasFallback(opts);
+                bi = builtinReady(opts);
+                const http = httpPrimary(opts);
                 const backing_off = self.status == .offline and std.time.milliTimestamp() < self.retry_at_ms;
-                // With a local fallback, a down (or keyless) endpoint is
-                // skipped for every kind of request, so nothing waits on it.
-                skip_primary = fallback and (backing_off or keyMissing(opts));
-                skip_offline = !fallback and job.kind == .suggest and backing_off;
+                // With something to fall back on, a down (or keyless)
+                // endpoint is skipped for every kind of request, so
+                // nothing waits on it.
+                skip_primary = !http or ((fallback or bi) and (backing_off or keyMissing(opts)));
+                skip_offline = http and !fallback and !bi and job.kind == .suggest and backing_off;
             }
+            if (!bi) if (opts.builtin) |b| b.prepare(b.ctx);
             defer job.deinit();
 
             var err: ?openai.Error = null;
@@ -368,12 +421,21 @@ pub const Engine = struct {
                     };
                     err = primary_err;
                 }
-                if (fallback and (skip_primary or (primary_err != null and fallbackWorthy(primary_err.?) and self.nothingStreamed()))) {
+                var need = skip_primary or (primary_err != null and fallbackWorthy(primary_err.?) and self.nothingStreamed());
+                if (need and bi) {
+                    used = .builtin;
+                    err = self.attemptBuiltin(&job, opts.builtin.?);
+                    need = err != null and fallbackWorthy(err.?) and self.nothingStreamed();
+                }
+                if (need and fallback) {
                     used = .local;
                     err = self.attempt(&job, opts, opts.fallback_endpoint, opts.fallback_model, null, "");
                     if (err) |e| if (e == error.Offline and opts.autostart_ollama and self.autostart(opts.fallback_endpoint)) {
                         err = self.attempt(&job, opts, opts.fallback_endpoint, opts.fallback_model, null, "");
                     };
+                } else if (need and !bi and skip_primary) {
+                    // Nothing could take the request (built-in model missing).
+                    err = error.Offline;
                 }
             }
 
@@ -384,7 +446,10 @@ pub const Engine = struct {
                 if (!cancelled) self.noteOutcome(primary_err);
             }
             if (err) |e| if (e == error.Cancelled) continue;
-            if (used == .local) {
+            if (used == .builtin) {
+                self.builtin_status = if (err == null) .ready else .offline;
+                if (err == null) self.served_by = .builtin;
+            } else if (used == .local) {
                 self.local_status = if (err == null) .ready else .offline;
                 if (err == null) self.served_by = .local;
             } else if (tried_primary and err == null) {
@@ -414,6 +479,20 @@ pub const Engine = struct {
             .reasoning = reasoning,
             .http = &self.http,
         }, &self.cancel, Sink{ .engine = self, .gen = job.gen, .max_lines = job.max_lines }) catch |e| return e;
+        return null;
+    }
+
+    /// One request on the built-in model.
+    fn attemptBuiltin(self: *Engine, job: *const Job, b: Builtin) ?openai.Error {
+        _ = @atomicRmw(u64, &self.builtin_requests, .Add, 1, .seq_cst);
+        const S = struct {
+            fn on(ctx: *anyopaque, text: []const u8) bool {
+                const sink: *const Sink = @ptrCast(@alignCast(ctx));
+                return sink.onDelta(text);
+            }
+        };
+        var sink = Sink{ .engine = self, .gen = job.gen, .max_lines = job.max_lines };
+        b.generate(b.ctx, job.messages, job.max_tokens, &self.cancel, &sink, S.on) catch |e| return e;
         return null;
     }
 
@@ -684,6 +763,126 @@ test "engine: a local endpoint never uses the fallback" {
     t.allocator.free(u.text);
     try t.expect(u.failed != null);
     try t.expectEqual(@as(u64, 0), e.local_requests);
+}
+
+/// Stand-in for the built-in model.
+const FakeBuiltin = struct {
+    present: bool = true,
+    fail: bool = false,
+    reply: []const u8 = "echo built-in\n",
+    calls: u32 = 0,
+    prepared: u32 = 0,
+
+    fn ready(ctx: *anyopaque) bool {
+        const f: *FakeBuiltin = @ptrCast(@alignCast(ctx));
+        return f.present;
+    }
+    fn prepare(ctx: *anyopaque) void {
+        const f: *FakeBuiltin = @ptrCast(@alignCast(ctx));
+        f.prepared += 1;
+    }
+    fn generate(ctx: *anyopaque, messages: []const openai.Message, max_tokens: u32, cancel: *openai.Cancel, sink_ctx: *anyopaque, on_delta: *const fn (*anyopaque, []const u8) bool) openai.Error!void {
+        _ = messages;
+        _ = max_tokens;
+        _ = cancel;
+        const f: *FakeBuiltin = @ptrCast(@alignCast(ctx));
+        f.calls += 1;
+        if (f.fail) return error.BadResponse;
+        _ = on_delta(sink_ctx, f.reply);
+    }
+    fn hook(f: *FakeBuiltin) Builtin {
+        return .{ .ctx = f, .ready = ready, .prepare = prepare, .generate = generate };
+    }
+};
+
+test "engine: endpoint \"builtin\" runs on the built-in model" {
+    var fake = FakeBuiltin{};
+    const e = try Engine.init(t.allocator, .{ .endpoint = builtin_endpoint, .model = "", .builtin = fake.hook() });
+    defer e.deinit();
+    try t.expectEqual(Provider.builtin, e.activeProvider());
+    var ebuf: [64]u8 = undefined;
+    try t.expectEqualStrings("builtin", e.activeEndpoint(&ebuf));
+    const g = try e.submit(.suggest, &msgs, 32, 0);
+    const u = try waitDone(e, g, 3000);
+    defer t.allocator.free(u.text);
+    try t.expect(u.failed == null);
+    try t.expectEqualStrings("echo built-in\n", u.text);
+    try t.expectEqual(@as(u64, 0), e.requests);
+    try t.expectEqual(@as(u64, 1), e.builtin_requests);
+    try t.expectEqual(Status.ready, e.getStatus());
+    try t.expectEqual(Provider.builtin, e.served_by);
+}
+
+test "engine: a down endpoint falls to the built-in model before Ollama" {
+    const replies = [_]mock.Reply{.{ .chunks = mock.sse(&.{"ollama\\n"}) }};
+    const local_srv = try mock.MockServer.start(t.allocator, &replies);
+    defer local_srv.deinit();
+    var lbuf: [64]u8 = undefined;
+    var fake = FakeBuiltin{};
+    const e = try Engine.init(t.allocator, .{
+        .endpoint = "http://192.0.2.1:9/v1",
+        .model = "grok",
+        .timeout_ms = 300,
+        .fallback_endpoint = local_srv.url(&lbuf),
+        .fallback_model = "m",
+        .builtin = fake.hook(),
+    });
+    defer e.deinit();
+    try t.expectEqual(Provider.primary, e.activeProvider());
+    const g = try e.submit(.explain, &msgs, 32, 0);
+    const u = try waitDone(e, g, 5000);
+    defer t.allocator.free(u.text);
+    try t.expect(u.failed == null);
+    try t.expectEqualStrings("echo built-in\n", u.text);
+    try t.expectEqual(Provider.builtin, e.activeProvider());
+    try t.expectEqual(@as(u64, 0), e.local_requests);
+    // A failing built-in model hands over to Ollama.
+    fake.fail = true;
+    const g2 = try e.submit(.ask, &msgs, 32, 0);
+    const v = try waitDone(e, g2, 3000);
+    defer t.allocator.free(v.text);
+    try t.expect(v.failed == null);
+    try t.expectEqualStrings("ollama\n", v.text);
+    try t.expectEqual(@as(u64, 1), e.local_requests);
+    try t.expectEqual(Provider.local, e.served_by);
+}
+
+test "engine: a reachable keyed endpoint still comes first" {
+    const replies = [_]mock.Reply{.{ .chunks = mock.sse(&.{"grok"}) }};
+    const srv = try mock.MockServer.start(t.allocator, &replies);
+    defer srv.deinit();
+    var buf: [64]u8 = undefined;
+    var fake = FakeBuiltin{};
+    // A non-local URL is needed for the fallback rules; the mock is local, so
+    // only the built-in hook is set here.
+    const e = try Engine.init(t.allocator, .{ .endpoint = srv.url(&buf), .model = "grok", .builtin = fake.hook() });
+    defer e.deinit();
+    try t.expectEqual(Provider.primary, e.activeProvider());
+    const g = try e.submit(.ask, &msgs, 32, 0);
+    const u = try waitDone(e, g, 3000);
+    defer t.allocator.free(u.text);
+    try t.expectEqualStrings("grok", u.text);
+    try t.expectEqual(@as(u32, 0), fake.calls);
+}
+
+test "engine: a missing built-in model is offline and asks for the download" {
+    var fake = FakeBuiltin{ .present = false };
+    const e = try Engine.init(t.allocator, .{ .endpoint = builtin_endpoint, .model = "", .builtin = fake.hook() });
+    defer e.deinit();
+    try t.expectEqual(Status.offline, e.getStatus());
+    const g = try e.submit(.ask, &msgs, 32, 0);
+    const u = try waitDone(e, g, 3000);
+    defer t.allocator.free(u.text);
+    try t.expectEqual(@as(?openai.Error, error.Offline), u.failed);
+    try t.expectEqual(@as(u32, 1), fake.prepared);
+    try t.expectEqual(@as(u32, 0), fake.calls);
+    // Once the file arrives it answers.
+    fake.present = true;
+    try t.expectEqual(Status.ready, e.getStatus());
+    const g2 = try e.submit(.ask, &msgs, 32, 0);
+    const v = try waitDone(e, g2, 3000);
+    defer t.allocator.free(v.text);
+    try t.expect(v.failed == null);
 }
 
 test "engine: live offline run on a real local model (DT_LIVE_OLLAMA=1)" {
