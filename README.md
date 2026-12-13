@@ -42,6 +42,7 @@ Context-aware, not just history-based.
 - Ctrl+Shift+Q (Cmd+Shift+Q on macOS; Cmd+Q still quits) asks a question about the selection, the last command's output, or the screen. The answer cites lines, which are highlighted; Down and Enter jump between them. Long output is truncated with a note. `config.ai.ask.enabled` and `config.ai.ask.max_lines` control it
 - Secrets (tokens, keys, passwords, env assignments) are redacted before anything is sent. The status area shows `AI thinking`, `AI ready`, `AI offline`, or `AI off`
 - What's new: the command palette entry "What's new", or `deathterminal --whats-new`, prints [CHANGELOG.md](CHANGELOG.md)
+- AI walkthrough: on the first launch (after sign-in) a popup shows how to use the terminal, step by step, with your real shortcuts, and lets you ask the AI questions about it. Reopen it from the command palette: "AI Walkthrough — How to use Death Terminal" (see [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md))
 - bash/zsh/fish OSC 133 shell integration, injected automatically (see [docs/AI.md](docs/AI.md))
 
 ### 🌌 Henad setup assistant

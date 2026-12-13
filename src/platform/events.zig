@@ -141,6 +141,9 @@ pub const Action = enum {
     share_copy,
     /// Show the bundled changelog. Palette only; also `deathterminal --whats-new`.
     whats_new,
+    /// The AI walkthrough popup (opens by itself on the first launch).
+    /// Palette only unless bound in config.keys.
+    ai_tour,
 
     /// goto_tab_N -> N-1.
     pub fn gotoIndex(self: Action) ?usize {
@@ -207,6 +210,7 @@ pub const Action = enum {
             .share_join => "Share: join a haunting",
             .share_copy => "Share: copy invite",
             .whats_new => "What's new",
+            .ai_tour => "AI Walkthrough — How to use Death Terminal",
             // Listed as "Go to tab N: <title>" entries instead.
             .goto_tab_1, .goto_tab_2, .goto_tab_3, .goto_tab_4, .goto_tab_5, .goto_tab_6, .goto_tab_7, .goto_tab_8, .goto_tab_9 => null,
             .none, .ai_accept, .ai_dismiss, .ai_next, .ai_prev, .command_palette, .plugin_binding => null,
